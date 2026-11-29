@@ -1,0 +1,87 @@
+# Mise à jour des mods lors d'une mise à jour Minecraft
+
+`mc_mod_migrator.py` prépare la migration d'un serveur Minecraft moddé vers une nouvelle version,
+**sans toucher au serveur d'origine** :
+
+1. **Serveur source** : sélection via l'API de [Crafty Controller](https://craftycontrol.com/) (v4, API v2)
+   ou via un simple dossier.
+2. **Version actuelle et loader** : détection automatique (logs, jars, `libraries/`, métadonnées des mods),
+   confirmée par l'utilisateur.
+3. **Version visée** : liste des versions plus récentes (manifeste officiel Mojang), avec pour chacune
+   le nombre de mods qui ont déjà une version compatible. La version proposée par défaut est
+   la plus récente parmi les mieux supportées.
+4. **Analyse des mods** : chaque `.jar` de `mods/` est identifié par son empreinte SHA-1 sur Modrinth
+   (et par empreinte sur CurseForge si une clé API est fournie). Pour chacun, le script cherche
+   une version compatible avec la version visée et le loader, et repère les dépendances requises manquantes.
+5. **Clonage** : clone le serveur dans Crafty (action `clone_server`, le clone est renommé
+   `<nom> - MC <version>`) ou copie le dossier en mode local.
+6. **Mise à jour du clone** : télécharge les nouvelles versions (empreintes vérifiées), met de côté
+   les anciennes, les mods incompatibles et non identifiés dans `mods_retires_<ancienne version>_<date>/`,
+   et écrit un rapport `rapport_migration_<date>.md`.
+   Pour **Fabric**, le lanceur serveur est aussi téléchargé et la commande de lancement du clone mise à jour
+   dans Crafty. Pour Forge / NeoForge / Quilt, le script indique la marche à suivre.
+
+Loaders gérés : Fabric, Quilt, Forge, NeoForge.
+
+## Prérequis
+
+- Python 3.8+ (aucune dépendance externe).
+- Accès Internet vers `api.modrinth.com`, `piston-meta.mojang.com`, `meta.fabricmc.net`
+  (et `api.curseforge.com` si clé CurseForge).
+- Avec Crafty : lancer le script **sur la machine qui héberge Crafty** (il lit et écrit directement
+  dans les dossiers des serveurs), avec un utilisateur qui a les droits sur ces dossiers.
+  L'utilisateur Crafty doit pouvoir créer des serveurs ; la modification de la commande
+  de lancement demande un super-utilisateur (sinon le script indique quoi changer à la main).
+
+## Utilisation
+
+Commencer par une analyse, qui ne modifie rien :
+
+```bash
+python3 mc_mod_migrator.py --server-dir /srv/minecraft/survie --analyse-only
+```
+
+Avec Crafty (le mot de passe est demandé, ou lu dans `CRAFTY_PASSWORD`) :
+
+```bash
+python3 mc_mod_migrator.py --crafty-url https://localhost:8443 --crafty-user admin --insecure
+```
+
+`--insecure` accepte le certificat auto-signé que Crafty utilise par défaut.
+
+Crafty dans Docker : les chemins vus par Crafty (`/crafty/servers/...`) ne sont pas ceux de l'hôte :
+
+```bash
+python3 mc_mod_migrator.py --crafty-url https://localhost:8443 --crafty-user admin --insecure --path-map /crafty/servers=/opt/crafty/servers
+```
+
+Options utiles :
+
+| Option | Effet |
+|---|---|
+| `--target 1.21.4` | Version visée sans la demander |
+| `--current 1.21.1` | Forcer la version actuelle |
+| `--loader fabric` | Forcer le loader |
+| `--curseforge-key KEY` | Identifier aussi les mods absents de Modrinth (ou `CURSEFORGE_API_KEY`) |
+| `--keep-incompatible` | Laisser les mods non compatibles dans `mods/` |
+| `--no-server-jar` | Ne pas toucher au jar serveur |
+| `--dry-run` | Tout simuler, ni clone ni téléchargement |
+| `--snapshots` | Proposer aussi les snapshots |
+| `-y` | Valeurs par défaut partout (mais refuse de continuer si des mods sont incompatibles) |
+
+## Limites
+
+- Crafty refuse de cloner un serveur allumé : le script propose de l'arrêter.
+- Certains auteurs CurseForge interdisent le téléchargement via l'API : ces mods sont signalés
+  « téléchargement manuel », avec le lien.
+- Les fichiers de `config/` ne sont pas migrés automatiquement : à vérifier si un mod change de format.
+- Faire une sauvegarde du monde avant de lancer le clone : la conversion d'un monde vers une version
+  plus récente est irréversible.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+Les tests sont hors-ligne : les API sont simulées.

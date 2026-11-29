@@ -1,0 +1,1346 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+mc_mod_migrator.py - Migration des mods d'un serveur Minecraft vers une nouvelle version.
+
+Étapes :
+  1. Lit le serveur existant (via l'API de Crafty Controller ou un dossier local).
+  2. Détecte le loader (Fabric / Quilt / Forge / NeoForge) et la version Minecraft actuelle.
+  3. Liste les versions Minecraft disponibles plus récentes (manifeste Mojang) et indique,
+     pour chacune, combien de mods ont déjà une version compatible.
+  4. Analyse chaque mod du dossier mods/ (identification par empreinte SHA-1 sur Modrinth,
+     puis par empreinte CurseForge si une clé API est fournie).
+  5. Propose de cloner le serveur (action "clone_server" de Crafty, ou copie locale),
+     puis télécharge les bonnes versions des mods dans le dossier mods/ du clone.
+
+Uniquement la bibliothèque standard Python (3.8+). Aucun `pip install` nécessaire.
+"""
+
+import argparse
+import getpass
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from collections import Counter
+from datetime import datetime
+
+__version__ = "1.0.0"
+
+USER_AGENT = "mc-mod-migrator/%s (python-urllib)" % __version__
+MODRINTH_API = "https://api.modrinth.com/v2"
+CURSEFORGE_API = "https://api.curseforge.com/v1"
+MOJANG_MANIFEST = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
+FABRIC_META = "https://meta.fabricmc.net/v2"
+CF_MINECRAFT_GAME_ID = 432
+CF_LOADER_IDS = {"forge": 1, "fabric": 4, "quilt": 5, "neoforge": 6}
+CF_LOADER_NAMES = {"forge": "Forge", "fabric": "Fabric", "quilt": "Quilt", "neoforge": "NeoForge"}
+KNOWN_LOADERS = ("fabric", "quilt", "forge", "neoforge")
+
+# Loaders acceptés côté Modrinth pour un loader de serveur donné
+# (Quilt sait charger les mods Fabric).
+MODRINTH_LOADERS = {
+    "fabric": ["fabric"],
+    "quilt": ["quilt", "fabric"],
+    "forge": ["forge"],
+    "neoforge": ["neoforge"],
+}
+
+ASSUME_YES = False  # positionné par --yes
+
+
+# --------------------------------------------------------------------------- #
+#  Affichage / saisie
+# --------------------------------------------------------------------------- #
+
+def say(msg=""):
+    print(msg, flush=True)
+
+
+def title(msg):
+    say()
+    say("=" * 78)
+    say("  " + msg)
+    say("=" * 78)
+
+
+def warn(msg):
+    say("[!] " + msg)
+
+
+def die(msg, code=1):
+    say("[ERREUR] " + msg)
+    sys.exit(code)
+
+
+def ask(question, default=None):
+    suffix = " [%s]" % default if default not in (None, "") else ""
+    if ASSUME_YES:
+        say("%s%s : %s" % (question, suffix, default if default is not None else ""))
+        return default
+    try:
+        rep = input("%s%s : " % (question, suffix)).strip()
+    except EOFError:
+        rep = ""
+    return rep if rep else default
+
+
+def ask_yes_no(question, default=True):
+    d = "O/n" if default else "o/N"
+    if ASSUME_YES:
+        say("%s (%s) : %s" % (question, d, "o" if default else "n"))
+        return default
+    while True:
+        try:
+            rep = input("%s (%s) : " % (question, d)).strip().lower()
+        except EOFError:
+            rep = ""
+        if not rep:
+            return default
+        if rep in ("o", "oui", "y", "yes"):
+            return True
+        if rep in ("n", "non", "no"):
+            return False
+
+
+def choose(question, options, default_index=0):
+    """options : liste de libellés. Renvoie l'index choisi."""
+    for i, label in enumerate(options, 1):
+        say("  %2d) %s" % (i, label))
+    while True:
+        rep = ask(question, str(default_index + 1))
+        if rep and rep.isdigit() and 1 <= int(rep) <= len(options):
+            return int(rep) - 1
+        if ASSUME_YES:
+            return default_index
+        warn("Choix invalide.")
+
+
+def short(text, width):
+    text = str(text or "")
+    return text if len(text) <= width else text[: width - 1] + "…"
+
+
+# --------------------------------------------------------------------------- #
+#  HTTP
+# --------------------------------------------------------------------------- #
+
+class HttpError(Exception):
+    def __init__(self, status, body, url):
+        super().__init__("HTTP %s sur %s : %s" % (status, url, body[:300]))
+        self.status = status
+        self.body = body
+        self.url = url
+
+
+def http_request(url, method="GET", payload=None, headers=None, ssl_ctx=None,
+                 timeout=60, retries=4):
+    hdrs = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+    if headers:
+        hdrs.update(headers)
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        hdrs["Content-Type"] = "application/json"
+    last_exc = None
+    for attempt in range(retries):
+        req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
+                body = resp.read()
+                if not body:
+                    return None
+                return json.loads(body.decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "replace")
+            if (e.code == 429 or e.code >= 500) and attempt < retries - 1:
+                wait = 2 ** attempt
+                if e.code == 429:
+                    try:
+                        wait = max(wait, int(e.headers.get("X-Ratelimit-Reset", "5")))
+                    except ValueError:
+                        wait = max(wait, 5)
+                time.sleep(wait)
+                continue
+            raise HttpError(e.code, body, url) from None
+        except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError) as e:
+            last_exc = e
+            if attempt < retries - 1:
+                time.sleep(2 ** attempt)
+                continue
+    raise last_exc
+
+
+def download_file(url, dest, expected_hashes=None, headers=None):
+    """Télécharge `url` vers `dest` en vérifiant les empreintes {algo: hex}."""
+    hdrs = {"User-Agent": USER_AGENT}
+    if headers:
+        hdrs.update(headers)
+    expected_hashes = {k: v.lower() for k, v in (expected_hashes or {}).items()
+                       if k in ("sha1", "sha512", "md5") and v}
+    hashers = {algo: hashlib.new(algo) for algo in expected_hashes}
+    tmp = dest + ".part"
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(url, headers=hdrs)
+            with urllib.request.urlopen(req, timeout=120) as resp, open(tmp, "wb") as f:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    for h in hashers.values():
+                        h.update(chunk)
+            break
+        except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError):
+            hashers = {algo: hashlib.new(algo) for algo in expected_hashes}
+            if attempt == 2:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+                raise
+            time.sleep(2 ** attempt)
+    for algo, h in hashers.items():
+        if h.hexdigest() != expected_hashes[algo]:
+            os.remove(tmp)
+            raise ValueError("Empreinte %s invalide pour %s" % (algo, os.path.basename(dest)))
+    os.replace(tmp, dest)
+
+
+# --------------------------------------------------------------------------- #
+#  Empreintes
+# --------------------------------------------------------------------------- #
+
+def murmur2_curseforge(data):
+    """Empreinte CurseForge : MurmurHash2 (seed 1) des octets sans espaces/tab/CR/LF."""
+    data = bytes(b for b in data if b not in (9, 10, 13, 32))
+    m = 0x5BD1E995
+    length = len(data)
+    h = (1 ^ length) & 0xFFFFFFFF
+    i = 0
+    while length >= 4:
+        k = data[i] | (data[i + 1] << 8) | (data[i + 2] << 16) | (data[i + 3] << 24)
+        k = (k * m) & 0xFFFFFFFF
+        k ^= k >> 24
+        k = (k * m) & 0xFFFFFFFF
+        h = (h * m) & 0xFFFFFFFF
+        h ^= k
+        i += 4
+        length -= 4
+    if length == 3:
+        h ^= data[i + 2] << 16
+    if length >= 2:
+        h ^= data[i + 1] << 8
+    if length >= 1:
+        h ^= data[i]
+        h = (h * m) & 0xFFFFFFFF
+    h ^= h >> 13
+    h = (h * m) & 0xFFFFFFFF
+    h ^= h >> 15
+    return h
+
+
+# --------------------------------------------------------------------------- #
+#  Lecture des jars de mods
+# --------------------------------------------------------------------------- #
+
+class Mod(object):
+    def __init__(self, path):
+        self.path = path
+        self.filename = os.path.basename(path)
+        with open(path, "rb") as f:
+            raw = f.read()
+        self.sha1 = hashlib.sha1(raw).hexdigest()
+        self.sha512 = hashlib.sha512(raw).hexdigest()
+        self.cf_fingerprint = None
+        self._raw_len = len(raw)
+        self.meta = read_jar_metadata(path)
+        # Identification
+        self.source = None            # "modrinth" | "curseforge" | None
+        self.project_id = None
+        self.project_name = None
+        self.current_version = None
+        self.current_game_versions = []
+        self.server_side = None        # Modrinth : required/optional/unsupported
+        self.web_url = None            # page CurseForge du projet
+        # Résultat pour la version cible
+        self.status = None             # "update" | "same" | "incompatible" | "unknown"
+        self.new = None                # dict décrivant le fichier à télécharger
+
+    def compute_cf_fingerprint(self):
+        if self.cf_fingerprint is None:
+            with open(self.path, "rb") as f:
+                self.cf_fingerprint = murmur2_curseforge(f.read())
+        return self.cf_fingerprint
+
+    @property
+    def display_name(self):
+        return self.project_name or self.meta.get("name") or self.meta.get("id") or self.filename
+
+    @property
+    def display_version(self):
+        return self.current_version or self.meta.get("version") or "?"
+
+
+def _toml_value(text, key):
+    m = re.search(r'^\s*%s\s*=\s*"([^"]*)"' % re.escape(key), text, re.M)
+    return m.group(1) if m else None
+
+
+def read_jar_metadata(path):
+    meta = {"loaders": set(), "id": None, "name": None, "version": None,
+            "mc_dep": None, "environment": None, "bad": False}
+    try:
+        z = zipfile.ZipFile(path)
+    except (zipfile.BadZipFile, OSError):
+        meta["bad"] = True
+        return meta
+    with z:
+        names = set(z.namelist())
+
+        def read(name):
+            try:
+                return z.read(name).decode("utf-8", "replace")
+            except KeyError:
+                return None
+
+        if "fabric.mod.json" in names:
+            meta["loaders"].add("fabric")
+            try:
+                j = json.loads(read("fabric.mod.json"), strict=False)
+                meta["id"] = j.get("id")
+                meta["name"] = j.get("name")
+                meta["version"] = j.get("version")
+                meta["environment"] = j.get("environment")
+                dep = (j.get("depends") or {}).get("minecraft")
+                meta["mc_dep"] = dep if isinstance(dep, str) else (", ".join(dep) if dep else None)
+            except (ValueError, AttributeError):
+                pass
+        if "quilt.mod.json" in names:
+            meta["loaders"].add("quilt")
+            try:
+                j = json.loads(read("quilt.mod.json"), strict=False).get("quilt_loader", {})
+                meta["id"] = meta["id"] or j.get("id")
+                meta["version"] = meta["version"] or j.get("version")
+                meta["name"] = meta["name"] or (j.get("metadata") or {}).get("name")
+            except (ValueError, AttributeError):
+                pass
+        toml_name = None
+        if "META-INF/neoforge.mods.toml" in names:
+            meta["loaders"].add("neoforge")
+            toml_name = "META-INF/neoforge.mods.toml"
+        if "META-INF/mods.toml" in names:
+            text = read("META-INF/mods.toml") or ""
+            meta["loaders"].add("neoforge" if 'modId="neoforge"' in text.replace(" ", "") else "forge")
+            toml_name = toml_name or "META-INF/mods.toml"
+        if toml_name:
+            text = read(toml_name) or ""
+            body = text.split("[[mods]]", 1)[-1]
+            meta["id"] = meta["id"] or _toml_value(body, "modId")
+            meta["name"] = meta["name"] or _toml_value(body, "displayName")
+            version = _toml_value(body, "version")
+            if version and "${" in version:
+                mf = read("META-INF/MANIFEST.MF") or ""
+                mm = re.search(r"^Implementation-Version:\s*(\S+)", mf, re.M)
+                version = mm.group(1) if mm else None
+            meta["version"] = meta["version"] or version
+    return meta
+
+
+def scan_mods(mods_dir):
+    mods = []
+    if not os.path.isdir(mods_dir):
+        die("Dossier de mods introuvable : %s" % mods_dir)
+    for name in sorted(os.listdir(mods_dir), key=str.lower):
+        p = os.path.join(mods_dir, name)
+        if os.path.isfile(p) and name.lower().endswith(".jar"):
+            mods.append(Mod(p))
+    return mods
+
+
+# --------------------------------------------------------------------------- #
+#  Détection du loader et de la version actuelle
+# --------------------------------------------------------------------------- #
+
+def detect_loader(server_dir, mods):
+    entries = [e.lower() for e in os.listdir(server_dir)]
+    if os.path.isdir(os.path.join(server_dir, ".quilt")) or any(e.startswith("quilt-server") for e in entries):
+        return "quilt", "fichiers Quilt à la racine du serveur"
+    if ("fabric-server-launcher.properties" in entries
+            or os.path.isdir(os.path.join(server_dir, ".fabric"))
+            or any(e.startswith("fabric-server") for e in entries)):
+        return "fabric", "fichiers Fabric à la racine du serveur"
+    if os.path.isdir(os.path.join(server_dir, "libraries", "net", "neoforged")):
+        return "neoforge", "libraries/net/neoforged"
+    if os.path.isdir(os.path.join(server_dir, "libraries", "net", "minecraftforge", "forge")):
+        return "forge", "libraries/net/minecraftforge"
+    votes = Counter(l for m in mods for l in m.meta["loaders"])
+    if votes:
+        loader, n = votes.most_common(1)[0]
+        return loader, "métadonnées de %d mod(s)" % n
+    return None, "aucun indice"
+
+
+VERSION_RE = r"(\d+\.\d+(?:\.\d+)?(?:-(?:pre|rc)\d+)?|\d\dw\d\d[a-z])"
+
+
+def detect_mc_version(server_dir):
+    """Renvoie une liste ordonnée de (source, version) candidates."""
+    found = []
+
+    def add(src, ver):
+        if ver and all(v != ver for _, v in found):
+            found.append((src, ver))
+
+    log = os.path.join(server_dir, "logs", "latest.log")
+    if os.path.isfile(log):
+        try:
+            with open(log, "r", encoding="utf-8", errors="replace") as f:
+                head = f.read(200000)
+            m = re.search(r"Starting minecraft server version " + VERSION_RE, head)
+            if m:
+                add("logs/latest.log", m.group(1))
+        except OSError:
+            pass
+
+    vh = os.path.join(server_dir, "version_history.json")
+    if os.path.isfile(vh):
+        try:
+            with open(vh, encoding="utf-8") as f:
+                m = re.search(r"MC: " + VERSION_RE, f.read())
+            if m:
+                add("version_history.json", m.group(1))
+        except OSError:
+            pass
+
+    libs = os.path.join(server_dir, "libraries", "net", "minecraft", "server")
+    if os.path.isdir(libs):
+        vers = [d.split("-")[0] for d in os.listdir(libs)]
+        for v in sorted(vers, reverse=True):
+            if re.fullmatch(VERSION_RE, v):
+                add("libraries/net/minecraft/server", v)
+
+    for e in sorted(os.listdir(server_dir)):
+        low = e.lower()
+        if not low.endswith(".jar"):
+            continue
+        for pat in (r"mc\.?" + VERSION_RE, r"^(?:forge|minecraft_server)[-.]" + VERSION_RE,
+                    r"^(?:paper|purpur|spigot)-" + VERSION_RE):
+            m = re.search(pat, low)
+            if m:
+                add("nom du jar %s" % e, m.group(1))
+                break
+        try:
+            with zipfile.ZipFile(os.path.join(server_dir, e)) as z:
+                if "version.json" in z.namelist():
+                    j = json.loads(z.read("version.json").decode("utf-8", "replace"))
+                    add("version.json dans %s" % e, j.get("id") or j.get("name"))
+        except (zipfile.BadZipFile, OSError, ValueError):
+            pass
+    return found
+
+
+# --------------------------------------------------------------------------- #
+#  Versions de Minecraft disponibles
+# --------------------------------------------------------------------------- #
+
+def fetch_mc_versions(include_snapshots=False):
+    """Liste des versions (plus récente en premier) : [{'id', 'type', 'releaseTime'}]."""
+    try:
+        data = http_request(MOJANG_MANIFEST)
+        versions = data["versions"]
+    except Exception as e:  # repli sur Modrinth
+        warn("Manifeste Mojang indisponible (%s), repli sur Modrinth." % e)
+        data = http_request(MODRINTH_API + "/tag/game_version")
+        versions = [{"id": v["version"], "type": v["version_type"], "releaseTime": v["date"]}
+                    for v in data]
+        versions.sort(key=lambda v: v["releaseTime"], reverse=True)
+    if not include_snapshots:
+        versions = [v for v in versions if v["type"] == "release"]
+    return versions
+
+
+# --------------------------------------------------------------------------- #
+#  Modrinth
+# --------------------------------------------------------------------------- #
+
+def _chunks(seq, n):
+    for i in range(0, len(seq), n):
+        yield seq[i:i + n]
+
+
+def modrinth_identify(mods):
+    if not mods:
+        return
+    found = {}
+    for chunk in _chunks([m.sha1 for m in mods], 200):
+        found.update(http_request(MODRINTH_API + "/version_files", "POST",
+                                  {"hashes": chunk, "algorithm": "sha1"}) or {})
+    project_ids = set()
+    for m in mods:
+        v = found.get(m.sha1)
+        if v:
+            m.source = "modrinth"
+            m.project_id = v["project_id"]
+            m.current_version = v.get("version_number")
+            m.current_game_versions = v.get("game_versions") or []
+            project_ids.add(m.project_id)
+    projects = modrinth_projects(project_ids)
+    for m in mods:
+        p = projects.get(m.project_id)
+        if p:
+            m.project_name = p.get("title")
+            m.server_side = p.get("server_side")
+
+
+def modrinth_projects(ids):
+    out = {}
+    ids = sorted(ids)
+    for chunk in _chunks(ids, 80):
+        url = MODRINTH_API + "/projects?ids=" + urllib.parse.quote(json.dumps(chunk))
+        for p in http_request(url) or []:
+            out[p["id"]] = p
+    return out
+
+
+def modrinth_updates(hashes, loaders, target):
+    out = {}
+    for chunk in _chunks(hashes, 200):
+        out.update(http_request(MODRINTH_API + "/version_files/update", "POST", {
+            "hashes": chunk, "algorithm": "sha1",
+            "loaders": loaders, "game_versions": [target]}) or {})
+    return out
+
+
+def _modrinth_file(version):
+    files = version.get("files") or []
+    if not files:
+        return None
+    f = next((x for x in files if x.get("primary")), files[0])
+    return {
+        "source": "modrinth",
+        "project_id": version["project_id"],
+        "version_number": version.get("version_number"),
+        "filename": f["filename"],
+        "url": f["url"],
+        "hashes": {k: v for k, v in (f.get("hashes") or {}).items() if k in ("sha1", "sha512")},
+        "dependencies": version.get("dependencies") or [],
+    }
+
+
+def modrinth_latest_for(project_id, loaders, target):
+    url = "%s/project/%s/version?loaders=%s&game_versions=%s" % (
+        MODRINTH_API, project_id,
+        urllib.parse.quote(json.dumps(loaders)),
+        urllib.parse.quote(json.dumps([target])))
+    versions = http_request(url) or []
+    # Préférence aux versions "release", puis beta, puis alpha
+    rank = {"release": 0, "beta": 1, "alpha": 2}
+    versions.sort(key=lambda v: (rank.get(v.get("version_type"), 3),
+                                 -_ts(v.get("date_published"))))
+    return versions[0] if versions else None
+
+
+def _ts(iso):
+    try:
+        return datetime.strptime(iso[:19], "%Y-%m-%dT%H:%M:%S").timestamp()
+    except (TypeError, ValueError):
+        return 0
+
+
+# --------------------------------------------------------------------------- #
+#  CurseForge (optionnel, clé API nécessaire)
+# --------------------------------------------------------------------------- #
+
+def cf_headers(key):
+    return {"x-api-key": key}
+
+
+def curseforge_identify(mods, key):
+    if not mods or not key:
+        return
+    fps = {m.compute_cf_fingerprint(): m for m in mods}
+    res = http_request("%s/fingerprints/%d" % (CURSEFORGE_API, CF_MINECRAFT_GAME_ID), "POST",
+                       {"fingerprints": list(fps)}, headers=cf_headers(key))
+    matches = (res or {}).get("data", {}).get("exactMatches", []) or []
+    mod_ids = set()
+    for match in matches:
+        f = match.get("file") or {}
+        m = fps.get(f.get("fileFingerprint"))
+        if m:
+            m.source = "curseforge"
+            m.project_id = match.get("id") or f.get("modId")
+            m.current_version = f.get("displayName")
+            m.current_game_versions = f.get("gameVersions") or []
+            mod_ids.add(m.project_id)
+    if mod_ids:
+        res = http_request(CURSEFORGE_API + "/mods", "POST", {"modIds": sorted(mod_ids)},
+                           headers=cf_headers(key))
+        infos = {p["id"]: p for p in (res or {}).get("data", [])}
+        for m in mods:
+            if m.source == "curseforge":
+                p = infos.get(m.project_id) or {}
+                m.project_name = p.get("name")
+                m.web_url = (p.get("links") or {}).get("websiteUrl")
+
+
+def curseforge_latest_for(mod_id, loader, target, key, web_url=None):
+    url = "%s/mods/%s/files?gameVersion=%s&modLoaderType=%d&pageSize=50" % (
+        CURSEFORGE_API, mod_id, urllib.parse.quote(target), CF_LOADER_IDS.get(loader, 0))
+    files = (http_request(url, headers=cf_headers(key)) or {}).get("data", []) or []
+    loader_tag = CF_LOADER_NAMES.get(loader, "").lower()
+    ok = []
+    for f in files:
+        gv = [g.lower() for g in f.get("gameVersions") or []]
+        if target.lower() not in gv:
+            continue
+        tags = [g for g in gv if g in [n.lower() for n in CF_LOADER_NAMES.values()]]
+        if tags and loader_tag not in tags and not (loader == "quilt" and "fabric" in tags):
+            continue
+        if f.get("isAvailable") is False:
+            continue
+        ok.append(f)
+    if not ok:
+        return None
+    ok.sort(key=lambda f: (f.get("releaseType", 3), -_ts(f.get("fileDate"))))
+    f = ok[0]
+    hashes = {}
+    for h in f.get("hashes") or []:
+        if h.get("algo") == 1:
+            hashes["sha1"] = h.get("value")
+        elif h.get("algo") == 2:
+            hashes["md5"] = h.get("value")
+    return {
+        "source": "curseforge",
+        "project_id": mod_id,
+        "version_number": f.get("displayName"),
+        "filename": f.get("fileName"),
+        "url": f.get("downloadUrl"),   # None si l'auteur interdit la distribution via l'API
+        "hashes": hashes,
+        "dependencies": [],
+        "page": "%s/files/%s" % (web_url, f.get("id")) if web_url else "CurseForge, projet %s" % mod_id,
+    }
+
+
+# --------------------------------------------------------------------------- #
+#  Analyse de compatibilité
+# --------------------------------------------------------------------------- #
+
+def survey_versions(mods, loader, candidates):
+    """Pour chaque version candidate, nombre de mods Modrinth ayant une version compatible."""
+    mr = [m for m in mods if m.source == "modrinth"]
+    result = {}
+    for v in candidates:
+        try:
+            ups = modrinth_updates([m.sha1 for m in mr], MODRINTH_LOADERS[loader], v)
+            result[v] = len([m for m in mr if m.sha1 in ups])
+        except Exception as e:
+            warn("Sondage %s impossible : %s" % (v, e))
+            result[v] = None
+    return result, len(mr)
+
+
+def analyse_target(mods, loader, target, cf_key=None):
+    loaders = MODRINTH_LOADERS[loader]
+    mr = [m for m in mods if m.source == "modrinth"]
+    ups = modrinth_updates([m.sha1 for m in mr], loaders, target) if mr else {}
+    for m in mods:
+        m.status, m.new = None, None
+        if m.source == "modrinth":
+            v = ups.get(m.sha1)
+            if not v:
+                m.status = "incompatible"
+                continue
+            m.new = _modrinth_file(v)
+            if m.new and m.new["hashes"].get("sha1") == m.sha1:
+                m.status = "same"
+            elif m.new:
+                m.status = "update"
+            else:
+                m.status = "incompatible"
+        elif m.source == "curseforge":
+            try:
+                m.new = curseforge_latest_for(m.project_id, loader, target, cf_key, m.web_url)
+            except Exception as e:
+                warn("CurseForge %s : %s" % (m.display_name, e))
+                m.new = None
+            if not m.new:
+                m.status = "incompatible"
+            elif m.new["hashes"].get("sha1") and m.new["hashes"]["sha1"] == m.sha1:
+                m.status = "same"
+            else:
+                m.status = "update"
+        else:
+            m.status = "unknown"
+    return resolve_dependencies(mods, loaders, target)
+
+
+def resolve_dependencies(mods, loaders, target):
+    """Dépendances obligatoires (Modrinth) absentes du dossier mods : à ajouter."""
+    known = {m.project_id for m in mods if m.source == "modrinth"}
+    extra = []
+    queue = [m.new for m in mods if m.new and m.new["source"] == "modrinth"]
+    seen = set(known)
+    while queue:
+        nxt = []
+        for new in queue:
+            for dep in new.get("dependencies") or []:
+                pid = dep.get("project_id")
+                if dep.get("dependency_type") != "required" or not pid or pid in seen:
+                    continue
+                seen.add(pid)
+                try:
+                    v = modrinth_latest_for(pid, loaders, target)
+                except Exception as e:
+                    warn("Dépendance %s : %s" % (pid, e))
+                    v = None
+                entry = {"project_id": pid, "new": _modrinth_file(v) if v else None,
+                         "name": pid}
+                extra.append(entry)
+                if entry["new"]:
+                    nxt.append(entry["new"])
+        queue = nxt
+    if extra:
+        projects = modrinth_projects({e["project_id"] for e in extra})
+        for e in extra:
+            e["name"] = (projects.get(e["project_id"]) or {}).get("title", e["project_id"])
+    return extra
+
+
+STATUS_LABEL = {
+    "update": "[MAJ]",
+    "same": "[ = ]",
+    "incompatible": "[ X ]",
+    "unknown": "[ ? ]",
+}
+
+
+def print_plan(mods, extra, target):
+    say("%-6s %-32s %-20s %-20s %s" % ("", "Mod", "Version actuelle", "Pour " + target, "Source"))
+    say("-" * 92)
+    for m in mods:
+        if m.status in ("update", "same"):
+            newv = m.new["version_number"] if m.status == "update" else "(déjà OK)"
+            if m.new and m.new["source"] == "curseforge" and not m.new.get("url"):
+                newv += " *manuel*"
+        elif m.status == "incompatible":
+            newv = "aucune version"
+        else:
+            newv = "non identifié"
+        src = {"modrinth": "Modrinth", "curseforge": "CurseForge"}.get(m.source, "-")
+        say("%-6s %-32s %-20s %-20s %s" % (STATUS_LABEL[m.status], short(m.display_name, 32),
+                                           short(m.display_version, 20), short(newv, 20), src))
+        if m.server_side == "unsupported":
+            say("       ^ mod marqué CLIENT UNIQUEMENT sur Modrinth : inutile côté serveur ?")
+    for e in extra:
+        newv = e["new"]["version_number"] if e["new"] else "aucune version"
+        say("%-6s %-32s %-20s %-20s %s" % ("[DEP]" if e["new"] else "[ X ]",
+                                           short(e["name"], 32), "(absent)", short(newv, 20),
+                                           "Modrinth (dépendance requise)"))
+    c = Counter(m.status for m in mods)
+    say("-" * 92)
+    say("Bilan : %d à mettre à jour, %d déjà compatibles, %d sans version pour %s, "
+        "%d non identifiés, %d dépendance(s) à ajouter."
+        % (c["update"], c["same"], c["incompatible"], target, c["unknown"],
+           len([e for e in extra if e["new"]])))
+
+
+# --------------------------------------------------------------------------- #
+#  Crafty Controller (API v2)
+# --------------------------------------------------------------------------- #
+
+class Crafty(object):
+    def __init__(self, url, insecure=False):
+        self.base = url.rstrip("/")
+        self.token = None
+        self.ctx = None
+        if insecure:
+            self.ctx = ssl.create_default_context()
+            self.ctx.check_hostname = False
+            self.ctx.verify_mode = ssl.CERT_NONE
+
+    def _call(self, method, path, payload=None, timeout=60):
+        headers = {"Authorization": "Bearer %s" % self.token} if self.token else {}
+        # Jamais de nouvel essai automatique sur une action (un clone en double, non merci).
+        retries = 3 if method == "GET" else 1
+        res = http_request(self.base + path, method, payload, headers=headers,
+                           ssl_ctx=self.ctx, retries=retries, timeout=timeout)
+        if isinstance(res, dict) and res.get("status") not in (None, "ok"):
+            raise RuntimeError("Crafty : %s %s" % (res.get("error"), res.get("error_data", "")))
+        return res.get("data") if isinstance(res, dict) else res
+
+    def login(self, username, password, totp=None):
+        payload = {"username": username, "password": password}
+        if totp:
+            payload["totp"] = totp
+        data = self._call("POST", "/api/v2/auth/login", payload)
+        self.token = data["token"]
+
+    def servers(self):
+        return self._call("GET", "/api/v2/servers") or []
+
+    def server(self, sid):
+        return self._call("GET", "/api/v2/servers/%s" % sid)
+
+    def stats(self, sid):
+        return self._call("GET", "/api/v2/servers/%s/stats" % sid) or {}
+
+    def action(self, sid, action, timeout=60):
+        return self._call("POST", "/api/v2/servers/%s/action/%s" % (sid, action), timeout=timeout)
+
+    def patch(self, sid, fields):
+        return self._call("PATCH", "/api/v2/servers/%s" % sid, fields)
+
+    def stop_and_wait(self, sid, timeout=180):
+        self.action(sid, "stop_server")
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            time.sleep(3)
+            if not self.stats(sid).get("running"):
+                return True
+        return False
+
+    def clone(self, sid):
+        before = {s["server_id"] for s in self.servers()}
+        new_id = None
+        try:
+            # Crafty copie tout le dossier avant de répondre : la réponse peut être longue.
+            data = self.action(sid, "clone_server", timeout=1800) or {}
+            new_id = data.get("new_server_id") if isinstance(data, dict) else None
+        except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError) as e:
+            warn("Pas de réponse de Crafty au clonage (%s), je surveille l'apparition du clone…" % e)
+        t0 = time.time()
+        while not new_id and time.time() - t0 < 1800:
+            diff = {s["server_id"] for s in self.servers()} - before
+            if diff:
+                new_id = diff.pop()
+                break
+            time.sleep(3)
+        if not new_id:
+            raise RuntimeError("Impossible de retrouver le serveur cloné.")
+        return new_id
+
+
+def map_path(path, mappings):
+    """Convertit un chemin vu par Crafty (ex. dans Docker) en chemin local."""
+    for src, dst in mappings:
+        if path == src or path.startswith(src.rstrip("/") + "/"):
+            return dst.rstrip("/") + path[len(src.rstrip("/")):]
+    return path
+
+
+# --------------------------------------------------------------------------- #
+#  Application des changements
+# --------------------------------------------------------------------------- #
+
+def copy_owner(ref_path, target_path):
+    """Si on tourne en root, donne aux nouveaux fichiers le propriétaire du dossier de référence."""
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return
+    try:
+        st = os.stat(ref_path)
+        os.chown(target_path, st.st_uid, st.st_gid)
+    except OSError:
+        pass
+
+
+def apply_plan(mods, extra, mods_dir, backup_dir, keep_incompatible=False, dry_run=False):
+    """Met à jour le dossier mods/ (d'un clone). Renvoie un journal [(niveau, texte)]."""
+    log = []
+    if not dry_run:
+        os.makedirs(backup_dir, exist_ok=True)
+        copy_owner(mods_dir, backup_dir)
+
+    def move_away(m, why):
+        dest = os.path.join(backup_dir, m.filename)
+        if dry_run:
+            log.append(("info", "[simulation] déplacerait %s vers %s (%s)" % (m.filename, backup_dir, why)))
+            return
+        shutil.move(os.path.join(mods_dir, m.filename), dest)
+        log.append(("info", "%s déplacé dans %s (%s)" % (m.filename, os.path.basename(backup_dir), why)))
+
+    def fetch(new, label):
+        if not new.get("url"):
+            log.append(("manuel", "%s : téléchargement manuel requis (distribution API interdite) : %s"
+                        % (label, new.get("page", ""))))
+            return False
+        dest = os.path.join(mods_dir, new["filename"])
+        if dry_run:
+            log.append(("info", "[simulation] téléchargerait %s" % new["filename"]))
+            return True
+        try:
+            download_file(new["url"], dest, new.get("hashes"))
+            copy_owner(mods_dir, dest)
+            log.append(("ok", "%s -> %s" % (label, new["filename"])))
+            return True
+        except Exception as e:
+            log.append(("erreur", "%s : échec du téléchargement (%s)" % (label, e)))
+            return False
+
+    for m in mods:
+        if m.status == "same":
+            log.append(("ok", "%s conservé (déjà compatible)" % m.display_name))
+        elif m.status == "update":
+            # On télécharge d'abord, on ne retire l'ancien qu'en cas de succès.
+            same_name = m.new["filename"] == m.filename
+            if same_name and not dry_run:
+                # Même nom de fichier : on sauvegarde d'abord l'ancien.
+                move_away(m, "ancienne version")
+                if not fetch(m.new, m.display_name):
+                    shutil.move(os.path.join(backup_dir, m.filename), os.path.join(mods_dir, m.filename))
+                    log.append(("erreur", "%s : ancienne version remise en place" % m.display_name))
+            elif fetch(m.new, m.display_name):
+                move_away(m, "ancienne version")
+        elif m.status in ("incompatible", "unknown"):
+            if keep_incompatible:
+                log.append(("attention", "%s laissé en place alors qu'il n'est pas vérifié/compatible"
+                            % m.display_name))
+            else:
+                move_away(m, "pas de version compatible" if m.status == "incompatible" else "non identifié")
+    for e in extra:
+        if e["new"]:
+            fetch(e["new"], "%s (dépendance)" % e["name"])
+        else:
+            log.append(("attention", "Dépendance requise %s introuvable pour cette version" % e["name"]))
+    return log
+
+
+def fabric_server_jar(target, dest_dir, dry_run=False):
+    """Télécharge le lanceur serveur Fabric pour `target`. Renvoie le nom du jar."""
+    loaders = http_request("%s/versions/loader/%s" % (FABRIC_META, urllib.parse.quote(target)))
+    if not loaders:
+        raise RuntimeError("Fabric ne supporte pas encore %s" % target)
+    loader = next((l["loader"]["version"] for l in loaders if l["loader"].get("stable")),
+                  loaders[0]["loader"]["version"])
+    installers = http_request(FABRIC_META + "/versions/installer")
+    installer = next((i["version"] for i in installers if i.get("stable")), installers[0]["version"])
+    name = "fabric-server-mc.%s-loader.%s-launcher.%s.jar" % (target, loader, installer)
+    url = "%s/versions/loader/%s/%s/%s/server/jar" % (FABRIC_META, target, loader, installer)
+    if not dry_run:
+        download_file(url, os.path.join(dest_dir, name))
+        copy_owner(dest_dir, os.path.join(dest_dir, name))
+    return name
+
+
+def update_server_jar(loader, target, new_dir, backup_dir, crafty=None, new_id=None,
+                      dry_run=False):
+    """Remplace le jar serveur quand c'est automatisable (Fabric). Renvoie des lignes de journal."""
+    log = []
+    if loader != "fabric":
+        hint = {
+            "neoforge": "https://neoforged.net/ (installeur -> 'java -jar neoforge-XXX-installer.jar --installServer')",
+            "forge": "https://files.minecraftforge.net/ (installeur -> 'java -jar forge-XXX-installer.jar --installServer')",
+            "quilt": "https://quiltmc.org/install/server/",
+        }.get(loader, "le site du loader")
+        log.append(("manuel", "Jar serveur %s à mettre à jour à la main pour %s : %s" % (loader, target, hint)))
+        return log
+    name = fabric_server_jar(target, new_dir, dry_run)
+    log.append(("ok", "Lanceur Fabric %s %s" % (name, "(simulation)" if dry_run else "téléchargé")))
+    # L'ancien server.jar vanilla (utilisé par le lanceur Fabric) doit être re-téléchargé
+    props = os.path.join(new_dir, "fabric-server-launcher.properties")
+    vanilla = "server.jar"
+    if os.path.isfile(props):
+        with open(props, encoding="utf-8", errors="replace") as f:
+            m = re.search(r"^serverJar=(.+)$", f.read(), re.M)
+            if m:
+                vanilla = m.group(1).strip()
+    vpath = os.path.join(new_dir, vanilla)
+    if os.path.isfile(vpath) and not dry_run:
+        shutil.move(vpath, os.path.join(backup_dir, os.path.basename(vanilla)))
+        log.append(("info", "%s (vanilla %s) mis de côté : le lanceur Fabric re-téléchargera le bon"
+                    % (vanilla, "ancienne version")))
+    if crafty and new_id:
+        srv = crafty.server(new_id)
+        old_exe = srv.get("executable") or ""
+        cmd = srv.get("execution_command") or ""
+        fields = {"executable": name}
+        if old_exe and old_exe in cmd:
+            fields["execution_command"] = cmd.replace(old_exe, name)
+        if dry_run:
+            log.append(("info", "[simulation] Crafty : executable -> %s" % name))
+            return log
+        try:
+            crafty.patch(new_id, fields)
+            log.append(("ok", "Crafty : jar de lancement du clone remplacé par %s" % name))
+        except Exception as e:
+            log.append(("manuel", "Crafty n'a pas accepté la modification de la commande (%s). "
+                                  "Dans Crafty > Config du clone, remplace '%s' par '%s'."
+                        % (e, old_exe, name)))
+    else:
+        log.append(("manuel", "Pense à lancer le serveur avec %s au lieu de l'ancien jar." % name))
+    return log
+
+
+def write_report(path, ctx, mods, extra, log):
+    lines = [
+        "# Migration des mods - %s" % datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "",
+        "- Serveur source : `%s`" % ctx["source_dir"],
+        "- Nouvelle installation : `%s`" % ctx["dest_dir"],
+        "- Loader : %s" % ctx["loader"],
+        "- Minecraft : %s -> %s" % (ctx["current"], ctx["target"]),
+        "",
+        "## Mods",
+        "",
+        "| État | Mod | Ancienne version | Nouvelle version | Source |",
+        "|---|---|---|---|---|",
+    ]
+    for m in mods:
+        newv = m.new["version_number"] if m.new else "-"
+        lines.append("| %s | %s | %s | %s | %s |" % (
+            STATUS_LABEL[m.status], m.display_name, m.display_version, newv, m.source or "-"))
+    for e in extra:
+        lines.append("| [DEP] | %s | (absent) | %s | modrinth |" % (
+            e["name"], e["new"]["version_number"] if e["new"] else "-"))
+    lines += ["", "## Journal", ""]
+    lines += ["- **%s** : %s" % (lvl, txt) for lvl, txt in log]
+    lines += ["", "## À vérifier", "",
+              "- Démarrer le nouveau serveur et lire `logs/latest.log` (mods manquants, crash au démarrage).",
+              "- Les fichiers de `config/` peuvent changer de format entre versions de mods.",
+              "- Les clients doivent installer les mêmes versions de mods (côté client).",
+              "- Faire une sauvegarde du monde avant de l'ouvrir dans la nouvelle version "
+              "(une mise à jour de monde est irréversible).", ""]
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+
+
+# --------------------------------------------------------------------------- #
+#  Programme principal
+# --------------------------------------------------------------------------- #
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(
+        description="Met à jour les mods d'un serveur Minecraft pour une nouvelle version.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Exemples :
+  # Avec Crafty Controller (mot de passe demandé, ou variable CRAFTY_PASSWORD)
+  python3 mc_mod_migrator.py --crafty-url https://localhost:8443 --crafty-user admin --insecure
+
+  # Crafty en Docker : chemin des serveurs dans le conteneur -> sur l'hôte
+  python3 mc_mod_migrator.py --crafty-url https://localhost:8443 --crafty-user admin \\
+      --insecure --path-map /crafty/servers=/opt/crafty/servers
+
+  # Sans Crafty : dossier local, copie dans un nouveau dossier
+  python3 mc_mod_migrator.py --server-dir /srv/minecraft/survie
+
+  # Analyse seule (aucune modification)
+  python3 mc_mod_migrator.py --server-dir /srv/minecraft/survie --analyse-only
+""")
+    src = p.add_argument_group("Serveur source")
+    src.add_argument("--server-dir", help="Dossier du serveur (mode sans Crafty).")
+    src.add_argument("--dest-dir", help="Dossier de la copie (mode sans Crafty). "
+                                        "Défaut : <server-dir>_<version>.")
+    cr = p.add_argument_group("Crafty Controller")
+    cr.add_argument("--crafty-url", default=os.environ.get("CRAFTY_URL"),
+                    help="URL de Crafty, ex. https://localhost:8443 (ou CRAFTY_URL).")
+    cr.add_argument("--crafty-user", default=os.environ.get("CRAFTY_USER"))
+    cr.add_argument("--crafty-token", default=os.environ.get("CRAFTY_TOKEN"),
+                    help="Jeton API Crafty (évite le login ; ou CRAFTY_TOKEN).")
+    cr.add_argument("--crafty-server", help="ID (UUID) ou nom du serveur dans Crafty.")
+    cr.add_argument("--insecure", action="store_true",
+                    help="Accepter le certificat auto-signé de Crafty.")
+    cr.add_argument("--path-map", action="append", default=[], metavar="CRAFTY=LOCAL",
+                    help="Correspondance de chemins si Crafty tourne en Docker (répétable).")
+    opt = p.add_argument_group("Options")
+    opt.add_argument("--target", help="Version Minecraft visée (sinon demandée).")
+    opt.add_argument("--current", help="Forcer la version Minecraft actuelle.")
+    opt.add_argument("--loader", choices=KNOWN_LOADERS, help="Forcer le loader.")
+    opt.add_argument("--snapshots", action="store_true", help="Proposer aussi les snapshots.")
+    opt.add_argument("--survey", type=int, default=8,
+                     help="Nombre de versions à sonder pour la compatibilité (défaut 8, 0 = non).")
+    opt.add_argument("--curseforge-key", default=os.environ.get("CURSEFORGE_API_KEY"),
+                     help="Clé API CurseForge (ou CURSEFORGE_API_KEY) pour les mods absents de Modrinth.")
+    opt.add_argument("--keep-incompatible", action="store_true",
+                     help="Laisser dans mods/ les mods incompatibles ou non identifiés.")
+    opt.add_argument("--no-server-jar", action="store_true",
+                     help="Ne pas toucher au jar du serveur (Fabric).")
+    opt.add_argument("--analyse-only", action="store_true", help="Analyse seule, aucune modification.")
+    opt.add_argument("--dry-run", action="store_true",
+                     help="Tout simuler : ni clone, ni copie, ni téléchargement.")
+    opt.add_argument("-y", "--yes", action="store_true", help="Répondre oui / valeur par défaut partout.")
+    p.add_argument("--version", action="version", version=__version__)
+    return p.parse_args(argv)
+
+
+def select_crafty_server(crafty, wanted):
+    servers = crafty.servers()
+    if not servers:
+        die("Aucun serveur visible dans Crafty pour cet utilisateur.")
+    if wanted:
+        for s in servers:
+            if wanted in (s.get("server_id"), s.get("server_name")):
+                return s
+        die("Serveur '%s' introuvable dans Crafty." % wanted)
+    say("Serveurs Crafty :")
+    idx = choose("Serveur à migrer", ["%s  (%s)" % (s.get("server_name"), s.get("server_id"))
+                                      for s in servers])
+    return servers[idx]
+
+
+def main(argv=None):
+    global ASSUME_YES
+    args = parse_args(argv)
+    ASSUME_YES = args.yes
+    mappings = []
+    for pm in args.path_map:
+        if "=" not in pm:
+            die("--path-map attend CRAFTY=LOCAL (reçu : %s)" % pm)
+        mappings.append(tuple(pm.split("=", 1)))
+
+    # ------------------------------------------------------------------ source
+    crafty, server_info, server_dir = None, None, None
+    title("1. Serveur source")
+    if args.crafty_url:
+        crafty = Crafty(args.crafty_url, args.insecure)
+        try:
+            if args.crafty_token:
+                crafty.token = args.crafty_token
+            else:
+                user = args.crafty_user or ask("Utilisateur Crafty")
+                pwd = os.environ.get("CRAFTY_PASSWORD") or getpass.getpass("Mot de passe Crafty : ")
+                try:
+                    crafty.login(user, pwd)
+                except HttpError as e:
+                    if "2FA" in e.body or "totp" in e.body.lower():
+                        crafty.login(user, pwd, ask("Code 2FA"))
+                    else:
+                        raise
+            server_info = select_crafty_server(crafty, args.crafty_server)
+            server_info = crafty.server(server_info["server_id"])
+        except ssl.SSLError as e:
+            die("Certificat refusé (%s). Ajoute --insecure si Crafty utilise un certificat auto-signé." % e)
+        except (HttpError, RuntimeError, urllib.error.URLError) as e:
+            die("Connexion à Crafty impossible : %s" % e)
+        server_dir = map_path(server_info["path"], mappings)
+        say("Serveur : %s" % server_info.get("server_name"))
+        say("Dossier : %s%s" % (server_dir, "" if server_dir == server_info["path"]
+                                else "  (Crafty : %s)" % server_info["path"]))
+        if not os.path.isdir(server_dir):
+            die("Ce dossier n'est pas accessible depuis cette machine. Lance le script sur l'hôte "
+                "de Crafty, ou utilise --path-map si Crafty tourne dans Docker.")
+    else:
+        server_dir = args.server_dir or ask("Dossier du serveur Minecraft")
+        if not server_dir or not os.path.isdir(server_dir):
+            die("Dossier introuvable : %s" % server_dir)
+        server_dir = os.path.abspath(server_dir)
+        say("Dossier : %s" % server_dir)
+
+    # ------------------------------------------------------------- mods + loader
+    title("2. Mods installés et version actuelle")
+    mods_dir = os.path.join(server_dir, "mods")
+    mods = scan_mods(mods_dir)
+    if not mods:
+        die("Aucun .jar dans %s" % mods_dir)
+    disabled = [f for f in os.listdir(mods_dir) if f.lower().endswith((".disabled", ".jar.old"))]
+    say("%d mod(s) trouvé(s) dans mods/%s" % (
+        len(mods), " (+%d désactivé(s), ignoré(s))" % len(disabled) if disabled else ""))
+    bad = [m.filename for m in mods if m.meta["bad"]]
+    if bad:
+        warn("Jar(s) illisible(s) : %s" % ", ".join(bad))
+
+    loader, why = (args.loader, "forcé") if args.loader else detect_loader(server_dir, mods)
+    if not loader:
+        idx = choose("Loader non détecté, lequel utilises-tu", list(KNOWN_LOADERS))
+        loader = KNOWN_LOADERS[idx]
+    else:
+        say("Loader détecté : %s (%s)" % (loader, why))
+        if not ask_yes_no("C'est bien ça ?", True):
+            loader = KNOWN_LOADERS[choose("Loader", list(KNOWN_LOADERS))]
+
+    say("Identification des mods sur Modrinth…")
+    try:
+        modrinth_identify(mods)
+    except Exception as e:
+        die("Modrinth injoignable : %s" % e)
+    unknown = [m for m in mods if not m.source]
+    if unknown and args.curseforge_key:
+        say("Recherche de %d mod(s) sur CurseForge…" % len(unknown))
+        try:
+            curseforge_identify(unknown, args.curseforge_key)
+        except Exception as e:
+            warn("CurseForge : %s" % e)
+    n_id = len([m for m in mods if m.source])
+    say("%d/%d mods identifiés." % (n_id, len(mods)))
+    if len(mods) - n_id and not args.curseforge_key:
+        say("    (astuce : --curseforge-key permet d'identifier les mods hors Modrinth)")
+
+    # Version actuelle : indices du serveur + intersection des versions des mods
+    detected = detect_mc_version(server_dir)
+    if crafty:
+        try:
+            v = str(crafty.stats(server_info["server_id"]).get("version") or "")
+            m = re.search(VERSION_RE, v)
+            if m:
+                detected.insert(0, ("Crafty (dernier ping)", m.group(1)))
+        except Exception:
+            pass
+    common = None
+    for m in mods:
+        if m.current_game_versions:
+            gv = set(m.current_game_versions)
+            common = gv if common is None else common & gv
+    for src, v in detected:
+        say("  indice : %-40s -> %s" % (src, v))
+    if common:
+        say("  versions communes à tous les mods identifiés : %s" % ", ".join(sorted(common)))
+    default_current = args.current or (detected[0][1] if detected else
+                                       (sorted(common)[-1] if common else None))
+    current = args.current or ask("Version Minecraft actuelle", default_current)
+    if not current:
+        die("Version actuelle inconnue.")
+
+    # ------------------------------------------------------------ version cible
+    title("3. Version Minecraft visée")
+    try:
+        versions = fetch_mc_versions(args.snapshots)
+    except Exception as e:
+        die("Impossible de récupérer la liste des versions : %s" % e)
+    ids = [v["id"] for v in versions]
+    if current in ids:
+        newer = ids[: ids.index(current)]
+    else:
+        warn("Version actuelle '%s' absente du manifeste, toutes les versions sont proposées." % current)
+        newer = ids[:20]
+    target = args.target
+    if not target:
+        if not newer:
+            say("Tu es déjà sur la dernière version (%s). Rien à migrer." % current)
+            return 0
+        shown = newer[:20]
+        scores, total = ({}, 0)
+        if args.survey:
+            say("Sondage de compatibilité sur Modrinth (%d versions)…" % min(args.survey, len(shown)))
+            scores, total = survey_versions(mods, loader, shown[: args.survey])
+        labels = []
+        for v in shown:
+            s = scores.get(v)
+            labels.append("%-10s %s" % (v, "" if s is None else "%d/%d mods Modrinth compatibles" % (s, total)))
+        say("Versions plus récentes que %s :" % current)
+        known = [s for s in scores.values() if s is not None]
+        default = 0
+        if known:  # la plus récente parmi les mieux supportées
+            default = next(i for i, v in enumerate(shown) if scores.get(v) == max(known))
+        target = shown[choose("Version visée", labels, default)]
+    elif target not in ids:
+        warn("'%s' n'est pas dans la liste officielle, on continue quand même." % target)
+    say("Migration envisagée : %s %s -> %s" % (loader, current, target))
+
+    # ----------------------------------------------------------------- analyse
+    title("4. Compatibilité des mods avec %s" % target)
+    extra = analyse_target(mods, loader, target, args.curseforge_key)
+    print_plan(mods, extra, target)
+    blocking = [m for m in mods if m.status in ("incompatible", "unknown")]
+
+    if args.analyse_only:
+        say("\nAnalyse terminée (--analyse-only), aucune modification.")
+        return 0
+    if blocking:
+        warn("%d mod(s) n'ont pas de version vérifiée pour %s. Ils seront %s." % (
+            len(blocking), target,
+            "laissés en place" if args.keep_incompatible else "retirés de mods/ du clone (sauvegardés à côté)"))
+        if not ask_yes_no("Continuer malgré tout ?", False):
+            say("Abandon. Rien n'a été modifié.")
+            return 0
+
+    # ------------------------------------------------------------ clone / copie
+    title("5. Nouvelle installation")
+    new_dir, new_id = None, None
+    if crafty:
+        if not ask_yes_no("Cloner '%s' dans Crafty pour la version %s ?" % (
+                server_info.get("server_name"), target), True):
+            say("Abandon. Rien n'a été modifié.")
+            return 0
+        sid = server_info["server_id"]
+        if args.dry_run:
+            say("[simulation] clone Crafty non effectué, on travaille en lecture seule.")
+            new_dir = server_dir
+        else:
+            if crafty.stats(sid).get("running"):
+                warn("Le serveur tourne : Crafty exige qu'il soit arrêté pour le cloner.")
+                if not ask_yes_no("L'arrêter maintenant ?", False):
+                    say("Abandon. Rien n'a été modifié.")
+                    return 0
+                if not crafty.stop_and_wait(sid):
+                    die("Le serveur ne s'est pas arrêté à temps.")
+            say("Clonage en cours (copie complète du dossier, ça peut prendre un moment)…")
+            try:
+                new_id = crafty.clone(sid)
+            except (HttpError, RuntimeError) as e:
+                die("Échec du clonage : %s" % e)
+            new_info = crafty.server(new_id)
+            new_dir = map_path(new_info["path"], mappings)
+            new_name = "%s - MC %s" % (server_info.get("server_name"), target)
+            try:
+                crafty.patch(new_id, {"server_name": new_name})
+            except Exception as e:
+                warn("Renommage du clone impossible (%s)." % e)
+                new_name = new_info.get("server_name")
+            say("Clone créé : %s (%s)" % (new_name, new_id))
+            say("Dossier    : %s" % new_dir)
+            if not os.path.isdir(os.path.join(new_dir, "mods")):
+                die("Le dossier mods/ du clone est introuvable : %s (vérifie --path-map)." % new_dir)
+    else:
+        default_dest = args.dest_dir or "%s_%s" % (server_dir.rstrip("/\\"), target)
+        if not ask_yes_no("Copier le serveur dans un nouveau dossier pour la version %s ?" % target, True):
+            say("Abandon. Rien n'a été modifié.")
+            return 0
+        new_dir = os.path.abspath(ask("Dossier de destination", default_dest))
+        if os.path.exists(new_dir):
+            die("%s existe déjà : je préfère ne rien écraser." % new_dir)
+        if args.dry_run:
+            say("[simulation] copie non effectuée.")
+            new_dir = server_dir
+        else:
+            say("Copie en cours…")
+            shutil.copytree(server_dir, new_dir, symlinks=True)
+            say("Copie terminée : %s" % new_dir)
+
+    # ---------------------------------------------------------- téléchargements
+    title("6. Mise à jour des mods dans la nouvelle installation")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    new_mods_dir = os.path.join(new_dir, "mods")
+    backup_dir = os.path.join(new_dir, "mods_retires_%s_%s" % (current, stamp))
+    # Les objets Mod pointent vers l'ancien dossier : seuls les noms de fichiers servent ici.
+    log = apply_plan(mods, extra, new_mods_dir, backup_dir, args.keep_incompatible, args.dry_run)
+    if not args.no_server_jar:
+        try:
+            log += update_server_jar(loader, target, new_dir, backup_dir, crafty, new_id, args.dry_run)
+        except Exception as e:
+            log.append(("erreur", "Mise à jour du jar serveur impossible : %s" % e))
+    for lvl, txt in log:
+        say("  %-9s %s" % ("[" + lvl + "]", txt))
+
+    report = os.path.join(new_dir, "rapport_migration_%s.md" % stamp)
+    if not args.dry_run:
+        write_report(report, {"source_dir": server_dir, "dest_dir": new_dir, "loader": loader,
+                              "current": current, "target": target}, mods, extra, log)
+        copy_owner(new_dir, report)
+
+    title("Terminé")
+    errors = [t for l, t in log if l in ("erreur", "manuel")]
+    if args.dry_run:
+        say("Simulation terminée, rien n'a été modifié.")
+    else:
+        say("Nouvelle installation : %s" % new_dir)
+        say("Rapport              : %s" % report)
+        say("Mods retirés         : %s" % backup_dir)
+    if errors:
+        warn("%d point(s) demandent une action manuelle (voir ci-dessus / le rapport)." % len(errors))
+    say("Le serveur d'origine n'a pas été modifié. Démarre le clone et surveille logs/latest.log.")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        say("\nInterrompu.")
+        sys.exit(130)
