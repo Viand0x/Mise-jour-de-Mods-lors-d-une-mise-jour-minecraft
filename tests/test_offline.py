@@ -38,6 +38,7 @@ class FakeApis(object):
         # hashes : nom logique -> sha1 du jar installé
         self.h = hashes
         self.new_content = {}  # url -> bytes
+        self.beta = False
 
     def file(self, pid, ver, content):
         url = "https://cdn.example/%s-%s.jar" % (pid, ver)
@@ -45,9 +46,9 @@ class FakeApis(object):
         return {"filename": "%s-%s.jar" % (pid, ver), "url": url, "primary": True,
                 "hashes": {"sha1": hashlib.sha1(content).hexdigest()}}
 
-    def version(self, pid, ver, content, deps=()):
+    def version(self, pid, ver, content, deps=(), vtype="release"):
         return {"project_id": pid, "version_number": ver, "game_versions": ["1.21.1"],
-                "loaders": ["fabric"], "version_type": "release",
+                "loaders": ["fabric"], "version_type": vtype,
                 "date_published": "2026-01-01T00:00:00Z",
                 "files": [self.file(pid, ver, content)],
                 "dependencies": [{"project_id": d, "dependency_type": "required"} for d in deps]}
@@ -83,7 +84,14 @@ class FakeApis(object):
                 out[self.h["lithium"]] = v  # même fichier => déjà compatible
             if target == "1.21.3":
                 out[self.h["oldmod"]] = self.version("OLDMOD01", "2.0", b"old-new")
+            if target == "1.21.4" and self.beta:
+                # L'API "update" renvoie une bêta alors qu'une stable existe
+                out[self.h["sodium"]] = self.version("AANobbMI", "0.7.0-beta", b"sodium-beta",
+                                                     deps=["P7dR8mSH"], vtype="beta")
             return out
+        if "/project/AANobbMI/version" in url:
+            return [self.version("AANobbMI", "0.7.0-beta", b"sodium-beta", vtype="beta"),
+                    self.version("AANobbMI", "0.6.5", b"sodium-new", deps=["P7dR8mSH"])]
         if "/project/P7dR8mSH/version" in url:
             return [self.version("P7dR8mSH", "0.110.0", b"fabric-api")]
         if url.endswith("/versions/loader/1.21.4"):
@@ -174,6 +182,15 @@ class OfflineTest(unittest.TestCase):
         # Le serveur d'origine est intact
         self.assertEqual(len(os.listdir(os.path.join(self.srv, "mods"))), 4)
         self.assertTrue(os.path.exists(os.path.join(self.srv, "server.jar")))
+
+    def test_prefers_stable(self):
+        self.apis.beta = True
+        code, out = self.run_main("--target", "1.21.4", "--analyse-only")
+        self.assertIn("0.6.5", out)
+        self.assertNotIn("BETA", out)
+        code, out = self.run_main("--target", "1.21.4", "--analyse-only", "--allow-unstable")
+        self.assertIn("0.7.0-beta", out)
+        self.assertIn("version BETA : pas de version stable", out)
 
     def test_map_path(self):
         self.assertEqual(mm.map_path("/crafty/servers/abc", [("/crafty/servers", "/opt/c/servers")]),

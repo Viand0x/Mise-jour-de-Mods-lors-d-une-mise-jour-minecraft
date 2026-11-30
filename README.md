@@ -63,6 +63,7 @@ Options utiles :
 | `--current 1.21.1` | Forcer la version actuelle |
 | `--loader fabric` | Forcer le loader |
 | `--curseforge-key KEY` | Identifier aussi les mods absents de Modrinth (ou `CURSEFORGE_API_KEY`) |
+| `--allow-unstable` | Accepter les versions bêta/alpha des mods (par défaut : version stable si elle existe) |
 | `--keep-incompatible` | Laisser les mods non compatibles dans `mods/` |
 | `--no-server-jar` | Ne pas toucher au jar serveur |
 | `--dry-run` | Tout simuler, ni clone ni téléchargement |
