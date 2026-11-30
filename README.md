@@ -19,10 +19,15 @@
 5. **Proxy Velocity** (vérifié **avant** le choix de la version visée) : le script retrouve le proxy
    qui déclare ce serveur dans son `velocity.toml` (parmi les serveurs Crafty, ou via `--proxy-dir`),
    lit dans le jar en place la liste exacte des versions de Minecraft qu'il accepte (classe
-   `ProtocolVersion`), télécharge le dernier build (API PaperMC) dans un dossier temporaire et lit
-   la sienne. Au choix de la version visée, chaque version indique : proxy OK, mise à jour du proxy
-   requise, ou aucun build compatible ; ces dernières ne sont jamais proposées par défaut et
-   demandent une confirmation. Les plugins du proxy (ViaVersion…) sont vérifiés sur Modrinth.
+   `ProtocolVersion`), puis fait de même pour quelques builds plus récents (API PaperMC),
+   téléchargés dans un dossier temporaire : le dernier de la branche en place et, pour chaque
+   version majeure, le plus récent et le plus récent stable (version sans `-SNAPSHOT`, canal stable).
+   Au choix de la version visée, chaque version indique : proxy OK, mise à jour requise (build
+   stable disponible, ou seulement snapshot/expérimental), ou aucun build compatible ; un proxy
+   stable est privilégié pour le choix par défaut, et une version sans build compatible demande
+   une confirmation. Au moment de la mise à jour, le build est choisi dans la liste (recommandé :
+   le plus stable, de préférence dans la même version majeure ; un changement de version
+   majeure est signalé). Les plugins du proxy (ViaVersion…) sont vérifiés sur Modrinth.
    Le script propose ensuite de mettre à jour le proxy **avant** la migration : arrêt, sauvegarde
    des anciens fichiers dans `maj_proxy_<date>/`, nouveau jar et plugins, commande de lancement
    mise à jour dans Crafty, redémarrage.

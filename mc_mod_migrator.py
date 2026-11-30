@@ -867,9 +867,9 @@ class Proxy(object):
         self.plugins = []
         self.current_time = None
         self.supported_installed = None  # versions MC acceptées par le jar en place (set) ou None
-        self.supported_latest = None     # idem pour le dernier build disponible
-        self.latest_local = None         # dernier build déjà téléchargé (dossier temporaire)
-        self.latest = None         # build le plus récent : dict(version, build, name, url, sha256, time)
+        self.candidates = []             # builds plus récents évalués (dicts, avec "supported" et "local")
+        self.api_ok = False              # l'API PaperMC a répondu
+        self.latest = None         # build choisi pour la mise à jour (un des candidats)
         self.update_available = False
 
 
@@ -971,6 +971,7 @@ def velocity_builds(version):
             dl = dls.get("server:default") or next(iter(dls.values()), None)
             if dl and dl.get("url"):
                 out.append({"build": int(b.get("id", b.get("build", 0))), "time": b.get("time"),
+                            "channel": (b.get("channel") or "").lower(),
                             "name": dl.get("name"), "url": dl.get("url"),
                             "sha256": (dl.get("checksums") or {}).get("sha256")})
         if out:
@@ -983,6 +984,7 @@ def velocity_builds(version):
         app = (b.get("downloads") or {}).get("application") or {}
         if app.get("name"):
             out.append({"build": int(b["build"]), "time": b.get("time"), "name": app["name"],
+                        "channel": (b.get("channel") or "").lower(),
                         "url": "%s/versions/%s/builds/%s/downloads/%s"
                                % (PAPER_V2_VELOCITY, q, b["build"], app["name"]),
                         "sha256": app.get("sha256")})
@@ -1016,8 +1018,58 @@ def version_range(versions):
     return "%s à %s" % (vs[0], vs[-1]) if vs else "?"
 
 
+STABLE_CHANNELS = ("", "default", "stable", "recommended")
+
+
+def build_is_stable(c):
+    return "SNAPSHOT" not in c["version"].upper() and (c.get("channel") or "") in STABLE_CHANNELS
+
+
+def build_kind(c):
+    parts = []
+    if "SNAPSHOT" in c["version"].upper():
+        parts.append("snapshot")
+    if (c.get("channel") or "") not in STABLE_CHANNELS:
+        parts.append("canal %s" % c["channel"])
+    return ", ".join(parts) or "stable"
+
+
+def _major(version):
+    k = _version_key(version or "")
+    return k[0] if k else None
+
+
+def velocity_candidates(px):
+    """Quelques builds plus récents que celui en place, à évaluer :
+    le dernier de la branche en place, et pour chaque version majeure le plus récent
+    et le plus récent stable (version sans -SNAPSHOT, canal stable)."""
+    lines = velocity_versions()
+    if not lines:
+        return []
+    px.api_ok = True
+    if px.version:
+        lines = [l for l in lines if _version_key(l) >= _version_key(px.version)]
+    else:
+        lines = lines[-3:]
+    wanted = [px.version] if px.version in lines else []
+    for major in sorted({_major(l) for l in lines}):
+        same = [l for l in lines if _major(l) == major]
+        releases = [l for l in same if "SNAPSHOT" not in l.upper()]
+        wanted += ([releases[-1]] if releases else []) + [same[-1]]
+    out = []
+    for line in dict.fromkeys(wanted):  # dédoublonne en gardant l'ordre
+        builds = velocity_builds(line)
+        stable = [b for b in builds if (b.get("channel") or "") in STABLE_CHANNELS]
+        for b in ([stable[-1]] if stable else []) + ([builds[-1]] if builds else []):
+            if line == px.version and px.build is not None and b["build"] <= px.build:
+                continue
+            if not any(c["version"] == line and c["build"] == b["build"] for c in out):
+                out.append(dict(b, version=line))
+    return out
+
+
 def assess_proxy(px, tmpdir):
-    """Versions acceptées par le Velocity en place et par le dernier build disponible."""
+    """Versions de Minecraft acceptées par le Velocity en place et par les builds plus récents."""
     if px.jar:
         px.supported_installed = velocity_supported_versions(os.path.join(px.dir, px.jar))
     try:
@@ -1025,48 +1077,83 @@ def assess_proxy(px, tmpdir):
             for b in velocity_builds(px.version):
                 if b["build"] == px.build:
                     px.current_time = b["time"]
-        line = (velocity_versions() or [px.version])[-1]
-        builds = velocity_builds(line) if line else []
-        if builds:
-            px.latest = dict(builds[-1], version=line)
+        px.candidates = velocity_candidates(px)
     except Exception as e:
         warn("API PaperMC injoignable ou inattendue (%s) : vérifie Velocity à la main sur "
              "https://papermc.io/downloads/velocity" % e)
-    px.update_available = bool(px.latest) and (px.latest["version"], px.latest["build"]) != (px.version, px.build)
-    if not px.update_available:
-        px.supported_latest = px.supported_installed
-    elif px.latest.get("url"):
-        # On télécharge le dernier build (dossier temporaire) pour lire ce qu'il supporte ;
-        # le même fichier servira à la mise à jour.
-        dest = os.path.join(tmpdir, px.latest["name"])
+        px.candidates = []
+    if px.candidates:
+        say("Téléchargement de %d build(s) candidat(s) dans un dossier temporaire "
+            "pour lire les versions qu'ils acceptent…" % len(px.candidates))
+    for c in px.candidates:
+        dest = os.path.join(tmpdir, c["name"])
         try:
-            download_file(px.latest["url"], dest, {"sha256": px.latest.get("sha256")})
-            px.latest_local = dest
-            px.supported_latest = velocity_supported_versions(dest)
+            download_file(c["url"], dest, {"sha256": c.get("sha256")})
+            c["local"] = dest
+            c["supported"] = velocity_supported_versions(dest)
         except Exception as e:
-            warn("Téléchargement du dernier build de Velocity impossible : %s" % e)
+            warn("Build %s %s : téléchargement impossible (%s)" % (c["version"], c["build"], e))
+    px.candidates = [c for c in px.candidates if c.get("local")]
+    px.update_available = bool(px.candidates)
 
 
 PROXY_LABEL = {
     "ok": "proxy OK",
     "ok?": "proxy probablement OK",
-    "maj": "proxy : MISE À JOUR requise",
+    "maj": "proxy : MISE À JOUR requise (build stable disponible)",
+    "maj_instable": "proxy : MISE À JOUR requise (seulement en snapshot/expérimental)",
     "non": "proxy : AUCUN build compatible",
     "?": "proxy : inconnu",
 }
+# Pour le choix par défaut de la version visée : un proxy stable passe avant tout
+PROXY_RANK = {"ok": 2, "ok?": 2, "maj": 2, "maj_instable": 1, "?": 1, "non": 0}
+
+
+def proxy_builds_for(px, version):
+    """Builds candidats qui acceptent `version`, le plus recommandé en premier :
+    stable d'abord, puis même version majeure que celui en place, puis le plus récent."""
+    ok = [c for c in px.candidates if c.get("supported") and version in c["supported"]]
+    return sorted(ok, key=lambda c: (build_is_stable(c), _major(c["version"]) == _major(px.version),
+                                     _ts(c.get("time")), c["build"]), reverse=True)
 
 
 def proxy_support(px, version, release_time=None):
-    """'ok' : le Velocity en place l'accepte ; 'maj' : seul le dernier build l'accepte ;
-    'non' : aucun build ne l'accepte ; 'ok?' / '?' : déduit de la date / inconnu."""
+    """'ok' : le Velocity en place l'accepte ; 'maj' / 'maj_instable' : un build plus récent
+    (stable / seulement instable) l'accepte ; 'non' : aucun build ; 'ok?' / '?' : date / inconnu."""
     if px.supported_installed is not None:
         if version in px.supported_installed:
             return "ok"
     elif px.current_time and release_time and _ts(px.current_time) >= _ts(release_time):
         return "ok?"
-    if px.supported_latest is not None:
-        return "maj" if version in px.supported_latest else "non"
+    ok = proxy_builds_for(px, version)
+    if ok:
+        return "maj" if build_is_stable(ok[0]) else "maj_instable"
+    if px.api_ok and all(c.get("supported") is not None for c in px.candidates):
+        return "non"
     return "?"
+
+
+def choose_proxy_build(px, target):
+    """Fait choisir le build de Velocity à installer. Renvoie False si aucun."""
+    builds = proxy_builds_for(px, target) or sorted(
+        px.candidates, key=lambda c: (build_is_stable(c), _ts(c.get("time"))), reverse=True)
+    if not builds:
+        px.latest = None
+        return False
+    labels = []
+    for i, c in enumerate(builds):
+        labels.append("%s build %s%s [%s], accepte %s%s" % (
+            c["version"], c["build"], " (%s)" % c["time"][:10] if c.get("time") else "",
+            build_kind(c), version_range(c.get("supported") or []),
+            "  <- recommandé" if i == 0 else ""))
+    say("Build de Velocity à installer :")
+    c = builds[choose("Build", labels, 0)]
+    if px.version and _major(c["version"]) != _major(px.version):
+        warn("Changement de version MAJEURE de Velocity (%s -> %s) : vérifie que tes plugins "
+             "sont compatibles avec Velocity %s." % (_major(px.version), _major(c["version"]),
+                                                    _major(c["version"])))
+    px.latest = c
+    return True
 
 
 def proxy_plugins(px, target):
@@ -1113,13 +1200,13 @@ def print_proxy(px, port):
         say("  Version de Velocity non trouvée (ni dans logs/latest.log, ni dans le nom du jar).")
     if px.supported_installed:
         say("    accepte Minecraft %s" % version_range(px.supported_installed))
-    if px.update_available:
-        say("  Dernier build disponible : %s build %s%s" % (
-            px.latest["version"], px.latest["build"],
-            " (du %s)" % px.latest["time"][:10] if px.latest.get("time") else ""))
-        if px.supported_latest:
-            say("    accepte Minecraft %s" % version_range(px.supported_latest))
-    elif px.latest:
+    if px.candidates:
+        say("  Builds plus récents :")
+        for c in px.candidates:
+            say("    %-18s build %-5s %-12s [%s]  accepte %s" % (
+                c["version"], c["build"], "(%s)" % c["time"][:10] if c.get("time") else "",
+                build_kind(c), version_range(c.get("supported") or []) if c.get("supported") else "?"))
+    elif px.api_ok:
         say("  [OK] Velocity est déjà au dernier build.")
 
 
@@ -1129,8 +1216,9 @@ def print_proxy_target(px, target, release_time):
         say("[OK] Le Velocity en place accepte déjà %s." % target)
     elif st == "ok?":
         say("[OK?] Build postérieur à la sortie de %s : probablement compatible (à confirmer)." % target)
-    elif st == "maj":
-        warn("Le Velocity en place n'accepte PAS %s : la mise à jour du proxy est nécessaire." % target)
+    elif st in ("maj", "maj_instable"):
+        warn("Le Velocity en place n'accepte PAS %s : la mise à jour du proxy est nécessaire%s." % (
+            target, "" if st == "maj" else " (aucun build stable ne l'accepte, seulement des snapshots)"))
     elif st == "non":
         warn("AUCUN build de Velocity n'accepte encore %s : les joueurs ne pourront pas passer par le proxy."
              % target)
@@ -1213,7 +1301,7 @@ def update_proxy(px, crafty, stamp, dry_run=False):
     """Met à jour Velocity et ses plugins (en place, anciens fichiers sauvegardés)."""
     log = []
     plugins = [p for p in px.plugins if p.status == "update"]
-    if not (px.update_available or plugins):
+    if not (px.latest or plugins):
         return [("ok", "Proxy déjà à jour.")]
     was_running = False
     if crafty and px.crafty_id:
@@ -1230,18 +1318,18 @@ def update_proxy(px, crafty, stamp, dry_run=False):
 
     backup = os.path.join(px.dir, "maj_proxy_%s" % stamp)
     if dry_run:
-        if px.update_available:
+        if px.latest:
             log.append(("info", "[simulation] Velocity -> %s" % px.latest["name"]))
         for p in plugins:
             log.append(("info", "[simulation] plugin %s -> %s" % (p.display_name, p.new["filename"])))
         return log
     os.makedirs(backup, exist_ok=True)
     copy_owner(px.dir, backup)
-    if px.update_available:
+    if px.latest:
         name = px.latest["name"]
         try:
-            if px.latest_local and os.path.isfile(px.latest_local):
-                shutil.copy2(px.latest_local, os.path.join(px.dir, name))
+            if px.latest.get("local") and os.path.isfile(px.latest["local"]):
+                shutil.copy2(px.latest["local"], os.path.join(px.dir, name))
             else:
                 download_file(px.latest["url"], os.path.join(px.dir, name),
                               {"sha256": px.latest.get("sha256")})
@@ -1784,10 +1872,11 @@ def main(argv=None):
         # Par défaut : on écarte les versions qu'aucun build du proxy n'accepte, puis la plus récente
         # parmi celles qui couvrent le plus de mods, en privilégiant les stables.
         candidates = [v for v in shown if support.get(v) != "non"] or shown
-        if scores:
+        if scores or support:
             def key(v):
                 s = scores.get(v) or {"stable": [], "unstable": []}
-                return (len(s["stable"]) + len(s["unstable"]), len(s["stable"]))
+                return (PROXY_RANK.get(support.get(v), 1),
+                        len(s["stable"]) + len(s["unstable"]), len(s["stable"]))
             best = max(key(v) for v in candidates)
             default = shown.index(next(v for v in candidates if key(v) == best))
         else:
@@ -1844,13 +1933,15 @@ def main(argv=None):
     if proxy and (proxy.update_available or plugin_updates):
         say()
         if ask_yes_no("Mettre à jour le proxy %s maintenant, AVANT la migration du serveur ?" % proxy.name,
-                      proxy_status == "maj"):
+                      proxy_status in ("maj", "maj_instable")):
+            if proxy.update_available and not choose_proxy_build(proxy, target):
+                proxy.latest = None
             log += update_proxy(proxy, crafty, stamp, args.dry_run)
             for lvl, txt in log:
                 say("  %-9s %s" % ("[" + lvl + "]", txt))
         else:
             log.append(("manuel", "Proxy %s non mis à jour." % proxy.name))
-            if proxy_status == "maj":
+            if proxy_status in ("maj", "maj_instable"):
                 warn("Sans mise à jour du proxy, les joueurs en %s ne pourront pas se connecter." % target)
 
     # ------------------------------------------------------------ clone / copie

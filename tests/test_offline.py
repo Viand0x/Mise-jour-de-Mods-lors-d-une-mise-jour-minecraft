@@ -109,15 +109,24 @@ class FakeApis(object):
                 {"id": "1.21.1", "type": "release", "releaseTime": "2024-08-08"},
             ]}
         if url == mm.PAPER_FILL_VELOCITY:
-            return {"versions": {"3.0.0": ["3.3.0-SNAPSHOT", "3.4.0-SNAPSHOT"]}}
-        if url == mm.PAPER_FILL_VELOCITY + "/versions/3.4.0-SNAPSHOT/builds":
-            def b(n, time):
-                name = "velocity-3.4.0-SNAPSHOT-%d.jar" % n
+            return {"versions": {"3.0.0": ["3.3.0-SNAPSHOT", "3.4.0-SNAPSHOT"],
+                                 "4.0.0": ["4.0.0", "4.1.0-SNAPSHOT"]}}
+        if url.startswith(mm.PAPER_FILL_VELOCITY + "/versions/") and url.endswith("/builds"):
+            version = url.split("/versions/")[1].split("/")[0]
+
+            def b(n, time, channel, supported):
+                name = "velocity-%s-%d.jar" % (version, n)
                 url = "https://fill.example/" + name
-                self.new_content[url] = velocity_jar(["1.21", "1.21.1", "1.21.2", "1.21.3"])
-                return {"id": n, "time": time + "T10:00:00Z", "channel": "ALPHA", "downloads": {
+                self.new_content[url] = velocity_jar(supported)
+                return {"id": n, "time": time + "T10:00:00Z", "channel": channel, "downloads": {
                     "server:default": {"name": name, "url": url, "checksums": {"sha256": "x"}}}}
-            return [b(400, "2024-06-01"), b(450, "2025-01-10")]
+            mc = ["1.21", "1.21.1", "1.21.2", "1.21.3"]
+            return {
+                "3.3.0-SNAPSHOT": [b(300, "2024-01-01", "STABLE", ["1.20.4"])],
+                "3.4.0-SNAPSHOT": [b(400, "2024-06-01", "STABLE", mc[:2]), b(450, "2025-01-10", "STABLE", mc)],
+                "4.0.0": [b(5, "2025-02-01", "STABLE", mc), b(6, "2025-02-15", "BETA", mc)],
+                "4.1.0-SNAPSHOT": [b(20, "2025-03-01", "ALPHA", mc + ["1.21.4"])],
+            }[version]
         if url.endswith("/version_files"):
             found = {}
             if "viaversion" in self.h:
@@ -312,21 +321,32 @@ class OfflineTest(unittest.TestCase):
         self.assertIn("Ce serveur y est déclaré sous : survie (port 25566)", out)
         self.assertIn("Velocity en place : 3.4.0-SNAPSHOT, build 400 (du 2024-06-01)", out)
         self.assertIn("accepte Minecraft 1.20.6 à 1.21.1", out)
-        self.assertIn("Dernier build disponible : 3.4.0-SNAPSHOT build 450", out)
-        self.assertIn("accepte Minecraft 1.21 à 1.21.3", out)
+        self.assertIn("3.4.0-SNAPSHOT     build 450   (2025-01-10) [snapshot]  accepte 1.21 à 1.21.3", out)
+        self.assertIn("4.0.0              build 5     (2025-02-01) [stable]  accepte 1.21 à 1.21.3", out)
+        self.assertIn("4.0.0              build 6     (2025-02-15) [canal beta]", out)
+        self.assertIn("4.1.0-SNAPSHOT     build 20    (2025-03-01) [snapshot, canal alpha]  accepte 1.21 à 1.21.4", out)
+        self.assertNotIn("build 300", out)
         lines = out.splitlines()
         i = next(n for n, l in enumerate(lines) if ") 1.21.4" in l)
-        self.assertIn("AUCUN build compatible", lines[i + 1])
+        self.assertIn("MISE À JOUR requise (seulement en snapshot/expérimental)", lines[i + 1])
         j = next(n for n, l in enumerate(lines) if ") 1.21.3" in l)
-        self.assertIn("MISE À JOUR requise", lines[j + 1])
+        self.assertIn("MISE À JOUR requise (build stable disponible)", lines[j + 1])
         self.assertIn("Migration envisagée : fabric 1.21.1 -> 1.21.3", out)
         self.assertIn("[MAJ] ViaVersion", out)
         # Rien n'est installé pendant une analyse
         self.assertTrue(os.path.exists(os.path.join(px, "velocity-3.4.0-SNAPSHOT-400.jar")))
-        self.assertFalse(os.path.exists(os.path.join(px, "velocity-3.4.0-SNAPSHOT-450.jar")))
+        self.assertEqual([f for f in os.listdir(px) if f.endswith(".jar")], ["velocity-3.4.0-SNAPSHOT-400.jar"])
 
     def test_unsupported_choice_needs_confirmation(self):
         px = self.make_proxy()
+        real = self.apis.__call__
+
+        def no_41(url, *a, **kw):
+            res = real(url, *a, **kw)
+            if url == mm.PAPER_FILL_VELOCITY:
+                res["versions"]["4.0.0"] = ["4.0.0"]
+            return res
+        self.apis = mock.Mock(side_effect=no_41, download=self.apis.download)
         answers = iter(["1", "2"])   # 1.21.4 (refusé ensuite), puis 1.21.3
         with mock.patch.object(mm, "ask", lambda q, d=None: next(answers) if q == "Version visée" else d):
             code, out = self.run_main("--analyse-only", "--proxy-dir", px,
@@ -338,9 +358,10 @@ class OfflineTest(unittest.TestCase):
         px = self.make_proxy()
         code, out = self.run_main("--target", "1.21.4", "--analyse-only", "--proxy-dir", px)
         self.assertEqual(code, 0, out)
-        self.assertIn("AUCUN build de Velocity n'accepte encore 1.21.4", out)
+        self.assertIn("Le Velocity en place n'accepte PAS 1.21.4 : la mise à jour du proxy est nécessaire "
+                      "(aucun build stable ne l'accepte, seulement des snapshots)", out)
         code, out = self.run_main("--target", "1.21.3", "--analyse-only", "--proxy-dir", px)
-        self.assertIn("Le Velocity en place n'accepte PAS 1.21.3", out)
+        self.assertIn("Le Velocity en place n'accepte PAS 1.21.3 : la mise à jour du proxy est nécessaire.", out)
         self.assertIn("[OK] Espace suffisant.", out)
         self.assertTrue(os.path.exists(os.path.join(px, "velocity-3.4.0-SNAPSHOT-400.jar")))
 
@@ -353,9 +374,14 @@ class OfflineTest(unittest.TestCase):
         px = self.make_proxy()
         code, out = self.run_main("--target", "1.21.3", "--proxy-dir", px, answers=lambda q, d=True: True)
         self.assertEqual(code, 0, out)
-        self.assertIn("Velocity mis à jour : velocity-3.4.0-SNAPSHOT-450.jar", out)
+        # Recommandé : le build stable (4.0.0 b5) avant le snapshot de la même branche
+        self.assertIn("4.0.0 build 5 (2025-02-01) [stable], accepte 1.21 à 1.21.3  <- recommandé", out)
+        self.assertIn("3.4.0-SNAPSHOT build 450", out)
+        self.assertIn("3) 4.1.0-SNAPSHOT build 20", out)  # snapshots proposés, mais après
+        self.assertIn("Changement de version MAJEURE de Velocity (3 -> 4)", out)
+        self.assertIn("Velocity mis à jour : velocity-4.0.0-5.jar", out)
         files = os.listdir(px)
-        self.assertIn("velocity-3.4.0-SNAPSHOT-450.jar", files)
+        self.assertIn("velocity-4.0.0-5.jar", files)
         self.assertNotIn("velocity-3.4.0-SNAPSHOT-400.jar", files)
         backup = [f for f in files if f.startswith("maj_proxy_")][0]
         self.assertEqual(sorted(os.listdir(os.path.join(px, backup))), ["ViaVersion-5.0.0.jar",
