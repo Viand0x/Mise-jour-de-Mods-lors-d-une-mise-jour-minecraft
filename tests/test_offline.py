@@ -19,6 +19,9 @@ import mc_mod_migrator as mm  # noqa: E402
 
 SODIUM, LITHIUM, OLDMOD, FABRIC_API = "AANobbMI", "gvQqBUqZ", "OLDMOD01", "P7dR8mSH"
 VIAVERSION = "P1OZGk5p"
+EPICGUARD, EPICPLUS, NEWMOD = "EPICGUA1", "EPICPLU1", "NEWMOD01"
+SLUGS = {"epicguardplus": {"id": EPICPLUS, "slug": "epicguardplus", "title": "EpicGuard Plus"},
+         "newmod": {"id": NEWMOD, "slug": "newmod", "title": "New Mod"}}
 
 
 def make_jar(path, fabric_meta=None, extra=None):
@@ -89,6 +92,15 @@ class FakeApis(object):
                     self.version(SODIUM, "1.0", self.jars["sodium"], ["1.21.1"], date="2025-01-01")]
         if pid == LITHIUM:
             return [self.version(LITHIUM, "1.0", self.jars["lithium"], ["1.21.1", "1.21.3", "1.21.4"])]
+        if pid == EPICGUARD:
+            return [self.version(EPICGUARD, "7.0", self.jars["epicguard"], ["1.20.2", "1.20.4"], date="2024-02-01")]
+        if pid == EPICPLUS:
+            return [self.version(EPICPLUS, "8.1", b"epic-plus", ["1.21.3", "1.21.4"], date="2026-10-01")]
+        if pid == NEWMOD:
+            return [self.version(NEWMOD, "1.0", b"new-mod", ["1.21.4"], date="2026-10-01")]
+        if pid == OLDMOD and getattr(self, "no_oldmod_beta", False):
+            return [self.version(OLDMOD, "2.0", b"old-new", ["1.21.3"], date="2026-02-01"),
+                    self.version(OLDMOD, "1.0", self.jars["oldmod"], ["1.21.1"], date="2025-01-01")]
         if pid == OLDMOD:
             return [self.version(OLDMOD, "3.0-beta", b"old-beta", ["1.21.4"], "beta", "2026-03-01"),
                     self.version(OLDMOD, "2.0", b"old-new", ["1.21.3"], date="2026-02-01"),
@@ -133,6 +145,9 @@ class FakeApis(object):
             if "viaversion" in self.h:
                 found[self.h["viaversion"]] = {"project_id": VIAVERSION, "version_number": "5.0.0",
                                                "game_versions": ["1.21.1"]}
+            if "epicguard" in self.h:
+                found[self.h["epicguard"]] = {"project_id": EPICGUARD, "version_number": "7.0",
+                                              "game_versions": ["1.20.2", "1.20.4"]}
             found.update({self.h["sodium"]: {"project_id": SODIUM, "version_number": "1.0",
                                        "game_versions": ["1.21", "1.21.1"]},
                     self.h["lithium"]: {"project_id": LITHIUM, "version_number": "1.0",
@@ -141,13 +156,22 @@ class FakeApis(object):
                                        "game_versions": ["1.21", "1.21.1"]}})
             return {h: v for h, v in found.items() if h in payload["hashes"]}
         if "/projects?ids=" in url:
-            return [{"id": SODIUM, "title": "Sodium", "server_side": "unsupported"},
-                    {"id": LITHIUM, "title": "Lithium", "server_side": "optional"},
-                    {"id": OLDMOD, "title": "Old Mod", "server_side": "required"},
-                    {"id": FABRIC_API, "title": "Fabric API", "server_side": "required"},
-                    {"id": VIAVERSION, "title": "ViaVersion", "server_side": "required"}]
+            recent = "2026-11-01T00:00:00Z"
+            return [{"id": SODIUM, "title": "Sodium", "server_side": "unsupported", "updated": recent},
+                    {"id": LITHIUM, "title": "Lithium", "server_side": "optional", "updated": recent},
+                    {"id": OLDMOD, "title": "Old Mod", "server_side": "required",
+                     "updated": "2025-02-01T00:00:00Z"},
+                    {"id": FABRIC_API, "title": "Fabric API", "server_side": "required", "updated": recent},
+                    {"id": VIAVERSION, "title": "ViaVersion", "server_side": "required", "updated": recent},
+                    {"id": EPICGUARD, "title": "EpicGuard", "server_side": "required",
+                     "updated": "2024-02-01T00:00:00Z"}]
         if "/project/" in url and "/version?" in url:
             return self.project_versions(url.split("/project/")[1].split("/")[0])
+        if "/project/" in url:
+            slug = url.split("/project/")[1]
+            if slug not in SLUGS:
+                raise mm.HttpError(404, "not found", url)
+            return SLUGS[slug]
         if "/versions/loader/1.21." in url:
             return [{"loader": {"version": "0.16.9", "stable": True}}]
         if url.endswith("/versions/installer"):
@@ -182,7 +206,7 @@ class OfflineTest(unittest.TestCase):
             jars[name] = read(p)
         self.apis = FakeApis(jars)
 
-    def make_proxy(self, port=25566, name="proxy", entry="survie"):
+    def make_proxy(self, port=25566, name="proxy", entry="survie", epicguard=False):
         px = os.path.join(self.tmp, name)
         os.makedirs(os.path.join(px, "logs"))
         os.makedirs(os.path.join(px, "plugins"))
@@ -197,6 +221,11 @@ class OfflineTest(unittest.TestCase):
         make_jar(via, extra={"velocity-plugin.json": '{"id": "viaversion", "name": "ViaVersion", "version": "5.0.0"}'})
         self.apis.jars["viaversion"] = read(via)
         self.apis.h["viaversion"] = hashlib.sha1(read(via)).hexdigest()
+        if epicguard:
+            eg = os.path.join(px, "plugins", "EpicGuard-7.0.jar")
+            make_jar(eg, extra={"velocity-plugin.json": '{"id": "epicguard", "name": "EpicGuard", "version": "7.0"}'})
+            self.apis.jars["epicguard"] = read(eg)
+            self.apis.h["epicguard"] = hashlib.sha1(read(eg)).hexdigest()
         return px
 
     def tearDown(self):
@@ -244,7 +273,7 @@ class OfflineTest(unittest.TestCase):
         self.assertNotIn("0.7.0-beta", out)
         self.assertIn("3.0-beta", out)           # Old Mod : seulement une bêta
         self.assertIn("n'existe qu'en BETA pour 1.21.4", out)
-        self.assertIn("2 à mettre à jour (dont 1 en bêta/alpha), 1 déjà compatibles", out)
+        self.assertIn("2 à mettre à jour (dont 1 en bêta/alpha), 0 remplacé(s), 1 déjà compatibles", out)
         self.assertIn("CLIENT UNIQUEMENT", out)
         self.assertIn("Fabric API", out)
         self.assertFalse(os.path.exists(self.srv + "_1.21.4"))
@@ -378,6 +407,77 @@ class OfflineTest(unittest.TestCase):
                                   else False)
         self.assertIn("plugin(s) pas encore compatible(s) : ViaVersion (jusqu'à 1.21.3)", out)
         self.assertIn("Abandon", out)
+
+    def test_staleness_and_links(self):
+        self.assertEqual(mm.parse_modrinth_ref("https://modrinth.com/plugin/epicguardplus/versions"),
+                         "epicguardplus")
+        self.assertEqual(mm.parse_modrinth_ref("modrinth.com/mod/sodium"), "sodium")
+        self.assertEqual(mm.parse_modrinth_ref("epicguardplus"), "epicguardplus")
+        self.assertIsNone(mm.parse_modrinth_ref("https://github.com/x/y/releases"))
+        self.assertEqual(mm.mc_major("1.21.3"), (1, 21))
+        self.assertEqual(mm.mc_major("26.1.2"), (26,))
+        item = mock.Mock(project_updated="2026-11-01T00:00:00Z")   # récent
+        reasons = mm.staleness(item, "1.20.4", ["26.3", "26.1", "1.21.11", "1.21", "1.20.4"])
+        self.assertEqual(reasons, ["déclaré jusqu'à Minecraft 1.20.4 seulement, 2 versions majeures de retard"])
+        self.assertEqual(mm.staleness(item, "1.21.11", ["26.3", "26.1", "1.21.11"]), [])
+
+    def run_replacing(self, link, *extra):
+        def answers(q, d=True):
+            return True if ("remplaçant" in q or "Remplacer" in q or "--analyse-only" not in extra) else d
+
+        def ask(q, d=None):
+            return link if q.startswith("Lien Modrinth") else d
+        with mock.patch.object(mm, "ask", ask):
+            return self.run_main(*extra, answers=answers)
+
+    def test_stale_plugin_without_replacement(self):
+        px = self.make_proxy(epicguard=True)
+        code, out = self.run_main("--analyse-only", "--proxy-dir", px)   # -y : pas de remplaçant
+        self.assertIn("EpicGuard semble ancien : pas de mise à jour depuis", out)
+        self.assertIn("=> Minecraft maximal avec ce proxy : 1.20.4 (limité par : EpicGuard)", out)
+
+    def test_stale_plugin_replaced(self):
+        px = self.make_proxy(epicguard=True)
+        code, out = self.run_replacing("https://modrinth.com/plugin/epicguardplus", "--analyse-only",
+                                       "--proxy-dir", px)
+        self.assertEqual(code, 0, out)
+        self.assertIn("-> EpicGuard sera remplacé par « EpicGuard Plus » (déclaré jusqu'à Minecraft 1.21.4)", out)
+        self.assertIn("remplacé par « EpicGuard Plus » : déclaré jusqu'à Minecraft 1.21.4", out)
+        self.assertIn("=> Minecraft maximal avec ce proxy : 1.21.4", out)
+        self.assertIn("[REM] EpicGuard", out)
+
+    def test_stale_plugin_replaced_in_proxy_clone(self):
+        px = self.make_proxy(epicguard=True)
+        code, out = self.run_replacing("epicguardplus", "--target", "1.21.3", "--proxy-dir", px)
+        self.assertEqual(code, 0, out)
+        clone = px + "_1.21.3"
+        self.assertEqual(sorted(os.listdir(os.path.join(clone, "plugins"))),
+                         ["EPICPLU1-8.1.jar", "P1OZGk5p-5.2.0.jar"])
+        self.assertEqual(sorted(os.listdir(os.path.join(px, "plugins"))),     # original intact
+                         ["EpicGuard-7.0.jar", "ViaVersion-5.0.0.jar"])
+
+    def test_unknown_link_is_refused(self):
+        px = self.make_proxy(epicguard=True)
+        links = iter(["https://github.com/x/epic/releases", "introuvable", ""])
+
+        def ask(q, d=None):
+            return next(links) if q.startswith("Lien Modrinth") else d
+        with mock.patch.object(mm, "ask", ask):
+            code, out = self.run_main("--analyse-only", "--proxy-dir", px,
+                                      answers=lambda q, d=True: True if "remplaçant" in q else d)
+        self.assertIn("Seuls les liens Modrinth sont gérés automatiquement", out)
+        self.assertIn("Projet « introuvable » introuvable sur Modrinth.", out)
+        self.assertIn("limité par : EpicGuard", out)
+
+    def test_stale_mod_replaced(self):
+        self.apis.no_oldmod_beta = True    # Old Mod : rien pour 1.21.4, projet sans mise à jour
+        code, out = self.run_replacing("https://modrinth.com/mod/newmod", "--target", "1.21.4")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Old Mod semble ancien : pas de mise à jour depuis", out)
+        self.assertIn("Plan mis à jour avec les remplaçants :", out)
+        self.assertIn("^ remplacé par « New Mod »", out)
+        self.assertIn("NEWMOD01-1.0.jar", self.new_mods("1.21.4"))
+        self.assertNotIn("oldmod.jar", self.new_mods("1.21.4"))
 
     def test_proxy_analysis_target(self):
         px = self.make_proxy()

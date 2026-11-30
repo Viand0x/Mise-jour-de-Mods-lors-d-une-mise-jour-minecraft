@@ -63,6 +63,7 @@ MODRINTH_LOADERS = {
 }
 
 ASSUME_YES = False  # positionné par --yes
+STALE_MONTHS = 6    # au-delà, un projet sans mise à jour est considéré comme ancien (--stale-months)
 
 
 # --------------------------------------------------------------------------- #
@@ -287,6 +288,8 @@ class Mod(object):
         # Résultat pour la version cible
         self.status = None             # "update" | "same" | "incompatible" | "unknown"
         self.declined = False          # bêta refusée par l'utilisateur
+        self.project_updated = None    # date de dernière mise à jour du projet (Modrinth)
+        self.replacement = None        # projet Modrinth de remplacement choisi par l'utilisateur
         self.new = None                # dict décrivant le fichier à télécharger
 
     def compute_cf_fingerprint(self):
@@ -522,6 +525,7 @@ def modrinth_identify(mods):
         if p:
             m.project_name = p.get("title")
             m.server_side = p.get("server_side")
+            m.project_updated = p.get("updated")
 
 
 def modrinth_projects(ids):
@@ -661,6 +665,108 @@ def curseforge_latest_for(mod_id, loader, target, key, web_url=None):
 
 
 # --------------------------------------------------------------------------- #
+#  Projets anciens et remplaçants
+# --------------------------------------------------------------------------- #
+
+def mc_major(version):
+    """Version « majeure » de Minecraft : 1.21.3 -> (1, 21) ; 26.1 -> (26,)."""
+    k = [int(x) for x in re.findall(r"\d+", version)]
+    return tuple(k[:2]) if k and k[0] == 1 else tuple(k[:1])
+
+
+def staleness(item, declared_max, releases):
+    """Raisons de considérer un projet comme ancien (liste vide si ce n'est pas le cas).
+    releases : versions officielles de Minecraft, la plus récente en premier."""
+    reasons = []
+    if item.project_updated:
+        months = (time.time() - _ts(item.project_updated)) / (30.44 * 86400)
+        if months >= STALE_MONTHS:
+            reasons.append("pas de mise à jour depuis %d mois (%s)" % (months, item.project_updated[:10]))
+    if declared_max and releases:
+        newer = {mc_major(r) for r in releases
+                 if RELEASE_RE.match(r) and _version_key(r) > _version_key(declared_max)}
+        behind = len(newer - {mc_major(declared_max)})
+        if behind >= 2:
+            reasons.append("déclaré jusqu'à Minecraft %s seulement, %d versions majeures de retard"
+                           % (declared_max, behind))
+    return reasons
+
+
+def parse_modrinth_ref(text):
+    """Lien Modrinth (ou identifiant / slug) -> slug ; None si ce n'est pas un lien Modrinth."""
+    text = (text or "").strip()
+    m = re.match(r"^(?:https?://)?(?:www\.)?modrinth\.com/(?:mod|plugin|datapack|project|modpack|"
+                 r"resourcepack|shader)/([^/?#]+)", text, re.I)
+    if m:
+        return m.group(1)
+    if re.fullmatch(r"[A-Za-z0-9_.-]+", text):
+        return text
+    return None
+
+
+def ask_replacement(name, reasons):
+    """Demande s'il existe un remplaçant (fork…) et son lien Modrinth. Renvoie le projet ou None."""
+    warn("%s semble ancien : %s." % (name, " ; ".join(reasons)))
+    if not ask_yes_no("Existe-t-il un remplaçant pour %s (fork, nouveau projet) ?" % name, False):
+        return None
+    while True:
+        ref = ask("Lien Modrinth du remplaçant (ex. https://modrinth.com/plugin/xxx), vide pour annuler")
+        if not ref:
+            return None
+        slug = parse_modrinth_ref(ref)
+        if not slug:
+            warn("Seuls les liens Modrinth sont gérés automatiquement (compatibilité et empreinte "
+                 "vérifiables). Pour un autre site, installe-le à la main après la migration.")
+            continue
+        try:
+            proj = http_request("%s/project/%s" % (MODRINTH_API, urllib.parse.quote(slug)))
+        except HttpError as e:
+            if e.status == 404:
+                warn("Projet « %s » introuvable sur Modrinth." % slug)
+                continue
+            raise
+        if ask_yes_no("Remplacer %s par « %s » (https://modrinth.com/project/%s) ?"
+                      % (name, proj.get("title"), proj.get("slug") or proj.get("id")), True):
+            return proj
+
+
+def _declared_max_of(versions):
+    declared = {g for v in versions for g in (v.get("game_versions") or [])}
+    return _max_release(declared), not declared
+
+
+def propose_mod_replacements(mods, mrv, target, releases, allow_unstable=False):
+    """Mods sans version pour `target` et anciens : proposition d'un remplaçant. Renvoie le nombre remplacé."""
+    n = 0
+    for m in mods:
+        if m.status != "incompatible" or m.source != "modrinth" or m.declined:
+            continue
+        try:
+            dmax, _agn = _declared_max_of(mrv.all(m.project_id))
+        except Exception:
+            dmax = _max_release(m.current_game_versions)
+        reasons = staleness(m, dmax, releases)
+        if not reasons:
+            continue
+        proj = ask_replacement(m.display_name, reasons)
+        if not proj:
+            continue
+        try:
+            stable, latest = mrv.for_target(proj["id"], target)
+        except Exception as e:
+            warn("« %s » : versions indisponibles (%s)" % (proj.get("title"), e))
+            continue
+        v = latest if allow_unstable else (stable or latest)
+        if not v:
+            warn("« %s » n'a pas non plus de version pour %s (loader du serveur) : %s reste retiré."
+                 % (proj.get("title"), target, m.display_name))
+            continue
+        m.replacement, m.new, m.status = proj, _modrinth_file(v), "replace"
+        n += 1
+    return n
+
+
+# --------------------------------------------------------------------------- #
 #  Analyse de compatibilité
 # --------------------------------------------------------------------------- #
 
@@ -757,7 +863,7 @@ def resolve_dependencies(mods, mrv, target):
 
 def confirm_unstable(mods, target):
     """Demande, mod par mod, s'il faut prendre une bêta/alpha faute de version stable."""
-    unstable = [m for m in mods if m.status == "update" and is_unstable(m.new)]
+    unstable = [m for m in mods if m.status in ("update", "replace") and is_unstable(m.new)]
     if not unstable:
         return
     say()
@@ -775,6 +881,7 @@ STATUS_LABEL = {
     "same": "[ = ]",
     "incompatible": "[ X ]",
     "unknown": "[ ? ]",
+    "replace": "[REM]",
 }
 
 
@@ -782,8 +889,8 @@ def print_plan(mods, extra, target):
     say("%-6s %-32s %-20s %-20s %s" % ("", "Mod", "Version actuelle", "Pour " + target, "Source"))
     say("-" * 92)
     for m in mods:
-        if m.status in ("update", "same"):
-            newv = m.new["version_number"] if m.status == "update" else "(déjà OK)"
+        if m.status in ("update", "same", "replace"):
+            newv = m.new["version_number"] if m.status != "same" else "(déjà OK)"
             if m.new and m.new["source"] == "curseforge" and not m.new.get("url"):
                 newv += " *manuel*"
         elif m.status == "incompatible":
@@ -795,7 +902,9 @@ def print_plan(mods, extra, target):
                                            short(m.display_version, 20), short(newv, 20), src))
         if m.server_side == "unsupported":
             say("       ^ mod marqué CLIENT UNIQUEMENT sur Modrinth : inutile côté serveur ?")
-        if m.status == "update" and is_unstable(m.new):
+        if m.status == "replace":
+            say("       ^ remplacé par « %s »" % m.replacement.get("title"))
+        if m.status in ("update", "replace") and is_unstable(m.new):
             say("       ^ n'existe qu'en %s pour %s (pas de version stable)" % (m.new["version_type"].upper(), target))
     for e in extra:
         newv = e["new"]["version_number"] if e["new"] else "aucune version"
@@ -807,9 +916,9 @@ def print_plan(mods, extra, target):
     c = Counter(m.status for m in mods)
     n_unstable = len([m for m in mods if m.status == "update" and is_unstable(m.new)])
     say("-" * 92)
-    say("Bilan : %d à mettre à jour (dont %d en bêta/alpha), %d déjà compatibles, "
+    say("Bilan : %d à mettre à jour (dont %d en bêta/alpha), %d remplacé(s), %d déjà compatibles, "
         "%d sans version pour %s, %d non identifiés, %d dépendance(s) à ajouter."
-        % (c["update"], n_unstable, c["same"], c["incompatible"], target, c["unknown"],
+        % (c["update"], n_unstable, c["replace"], c["same"], c["incompatible"], target, c["unknown"],
            len([e for e in extra if e["new"]])))
 
 
@@ -1275,6 +1384,34 @@ def scan_proxy_plugins(px):
         p.agnostic = not declared
 
 
+def propose_plugin_replacements(px, releases):
+    """Plugins anciens qui limitent le proxy : proposition d'un remplaçant (lien Modrinth)."""
+    latest = next((r for r in releases if RELEASE_RE.match(r)), None)
+    for p in px.plugins:
+        if p.source != "modrinth" or p.agnostic or not p.declared_max or not latest:
+            continue
+        if _le(latest, p.declared_max):
+            continue  # déjà compatible avec la dernière version : rien à proposer
+        reasons = staleness(p, p.declared_max, releases)
+        if not reasons:
+            continue
+        proj = ask_replacement(p.display_name, reasons)
+        if not proj:
+            continue
+        try:
+            dmax, agnostic = _declared_max_of(px.plugin_mrv.all(proj["id"]))
+        except Exception as e:
+            warn("« %s » : versions indisponibles (%s)" % (proj.get("title"), e))
+            continue
+        if not px.plugin_mrv.all(proj["id"]):
+            warn("« %s » n'a aucune version pour Velocity : remplacement impossible." % proj.get("title"))
+            continue
+        p.replacement, p.declared_max, p.agnostic = proj, dmax, agnostic
+        say("  -> %s sera remplacé par « %s » (%s)." % (
+            p.display_name, proj.get("title"),
+            "déclaré jusqu'à Minecraft %s" % dmax if dmax else "indépendant de la version"))
+
+
 def plugin_supports(p, version):
     """True / False selon la version de Minecraft la plus haute déclarée par le plugin,
     None si on ne peut pas le savoir (plugin absent de Modrinth)."""
@@ -1321,17 +1458,18 @@ def plan_proxy_plugins(px, target):
         if sup is False:
             p.status = "too_old"
             continue
+        pid = p.replacement["id"] if p.replacement else p.project_id
         cur_max = _max_release(p.current_game_versions)
-        if target in p.current_game_versions or (cur_max and _le(target, cur_max)):
+        if not p.replacement and (target in p.current_game_versions or (cur_max and _le(target, cur_max))):
             p.status = "same"
             continue
         try:
-            stable, latest = px.plugin_mrv.for_target(p.project_id, target)
+            stable, latest = px.plugin_mrv.for_target(pid, target)
             v = stable or latest
             if not v:
                 # Version non listée telle quelle mais couverte (ex. 1.21.10 entre 1.21.9 et 1.21.11) :
                 # on prend la plus récente qui déclare au moins cette version, stable de préférence.
-                allv = [x for x in px.plugin_mrv.all(p.project_id)
+                allv = [x for x in px.plugin_mrv.all(pid)
                         if p.agnostic or (_max_release(x.get("game_versions") or [])
                                           and _le(target, _max_release(x["game_versions"])))]
                 allv.sort(key=lambda x: (x.get("version_type") == "release", _ts(x.get("date_published"))),
@@ -1344,7 +1482,10 @@ def plan_proxy_plugins(px, target):
             p.status = "too_old"
             continue
         p.new = _modrinth_file(v)
-        p.status = "same" if p.new["hashes"].get("sha1") == p.sha1 else "update"
+        if p.replacement:
+            p.status = "replace"
+        else:
+            p.status = "same" if p.new["hashes"].get("sha1") == p.sha1 else "update"
 
 
 def print_proxy(px, port):
@@ -1370,6 +1511,11 @@ def print_proxy(px, port):
         for p in px.plugins:
             if p.source != "modrinth":
                 info = "absent de Modrinth : compatibilité non vérifiable automatiquement"
+            elif p.replacement:
+                info = "remplacé par « %s » : %s" % (
+                    p.replacement.get("title"),
+                    "déclaré jusqu'à Minecraft %s" % p.declared_max if p.declared_max
+                    else "indépendant de la version")
             elif p.agnostic:
                 info = "ne dépend pas de la version de Minecraft"
             elif p.declared_max:
@@ -1402,9 +1548,11 @@ def print_proxy_target(px, target, release_time):
     if px.plugins:
         say("Plugins du proxy :")
         for p in px.plugins:
-            label = {"update": "[MAJ]", "same": "[ = ]", "too_old": "[ X ]"}.get(p.status, "[ ? ]")
-            if p.status == "update":
-                info = "-> %s" % p.new["version_number"]
+            label = {"update": "[MAJ]", "same": "[ = ]", "too_old": "[ X ]",
+                     "replace": "[REM]"}.get(p.status, "[ ? ]")
+            if p.status in ("update", "replace"):
+                info = "-> %s%s" % ("« %s » " % p.replacement.get("title") if p.status == "replace" else "",
+                                    p.new["version_number"])
                 if is_unstable(p.new):
                     info += " (%s)" % p.new["version_type"]
             elif p.status == "same":
@@ -1420,7 +1568,8 @@ def print_proxy_target(px, target, release_time):
     return proxy_support(px, target, release_time)
 
 
-def check_proxy(crafty, mappings, proxy_dirs, server_dir, mods, tmpdir, self_id=None, self_name=None):
+def check_proxy(crafty, mappings, proxy_dirs, server_dir, mods, tmpdir, self_id=None, self_name=None,
+                releases=None):
     """Trouve le proxy Velocity qui sert ce serveur et lit ce qu'il supporte. Renvoie un Proxy ou None.
 
     Le lien proxy -> serveur se fait par le port. Si ce port est partagé avec d'autres serveurs,
@@ -1490,6 +1639,8 @@ def check_proxy(crafty, mappings, proxy_dirs, server_dir, mods, tmpdir, self_id=
     say("Vérification de Velocity (version en place et builds plus récents) et de ses plugins…")
     assess_proxy(px, tmpdir)
     scan_proxy_plugins(px)
+    if releases:
+        propose_plugin_replacements(px, releases)
     print_proxy(px, port)
     return px
 
@@ -1515,7 +1666,7 @@ def clone_and_update_proxy(px, crafty, mappings, target, stamp, dry_run=False):
     """Clone le proxy (Crafty, ou copie de dossier) puis met à jour Velocity et les plugins DU CLONE.
     Le proxy d'origine n'est pas modifié. Renvoie (journal, infos du clone ou None)."""
     log = []
-    plugins = [p for p in px.plugins if p.status == "update"]
+    plugins = [p for p in px.plugins if p.status in ("update", "replace")]
     if not (px.latest or plugins):
         return [("ok", "Proxy déjà à jour.")], None
     new_name = "%s - MC %s" % (px.name, target)
@@ -1607,7 +1758,9 @@ def clone_and_update_proxy(px, crafty, mappings, target, stamp, dry_run=False):
             copy_owner(pdir, dest)
             if p.new["filename"] != p.filename and os.path.exists(cur):
                 shutil.move(cur, os.path.join(old, p.filename))
-            log.append(("ok", "Plugin du clone %s -> %s" % (p.display_name, p.new["filename"])))
+            log.append(("ok", "Plugin du clone %s -> %s%s" % (
+                p.display_name, "« %s » " % p.replacement.get("title") if p.replacement else "",
+                p.new["filename"])))
         except Exception as e:
             if not os.path.exists(cur) and os.path.exists(os.path.join(old, p.filename)):
                 shutil.move(os.path.join(old, p.filename), cur)
@@ -1751,7 +1904,7 @@ def apply_plan(mods, extra, mods_dir, backup_dir, keep_incompatible=False, dry_r
     for m in mods:
         if m.status == "same":
             log.append(("ok", "%s conservé (déjà compatible)" % m.display_name))
-        elif m.status == "update":
+        elif m.status in ("update", "replace"):
             # On télécharge d'abord, on ne retire l'ancien qu'en cas de succès.
             same_name = m.new["filename"] == m.filename
             if same_name and not dry_run:
@@ -1917,6 +2070,8 @@ def parse_args(argv=None):
     opt.add_argument("--proxy-dir", action="append", default=[], metavar="DOSSIER",
                      help="Dossier d'un proxy Velocity (sinon cherché parmi les serveurs Crafty).")
     opt.add_argument("--no-proxy", action="store_true", help="Ne pas vérifier le proxy.")
+    opt.add_argument("--stale-months", type=int, default=6,
+                     help="Mois sans mise à jour au-delà desquels un mod/plugin est jugé ancien (défaut 6).")
     opt.add_argument("--no-server-jar", action="store_true",
                      help="Ne pas toucher au jar du serveur (Fabric).")
     opt.add_argument("--analyse-only", action="store_true", help="Analyse seule, aucune modification.")
@@ -1946,6 +2101,8 @@ def main(argv=None):
     global ASSUME_YES
     args = parse_args(argv)
     ASSUME_YES = args.yes
+    global STALE_MONTHS
+    STALE_MONTHS = args.stale_months
     mappings = []
     for pm in args.path_map:
         if "=" not in pm:
@@ -2065,6 +2222,12 @@ def main(argv=None):
         die("Version actuelle inconnue.")
 
     # ------------------------------------------------------------------- proxy
+    try:
+        versions = fetch_mc_versions(args.snapshots)
+    except Exception as e:
+        die("Impossible de récupérer la liste des versions : %s" % e)
+    releases = [v["id"] for v in versions if v.get("type") == "release"]
+
     title("3. Proxy")
     proxy = None
     tmpdir = tempfile.mkdtemp(prefix="mc_mod_migrator_")
@@ -2073,15 +2236,12 @@ def main(argv=None):
         say("Vérification du proxy désactivée (--no-proxy).")
     else:
         proxy = check_proxy(crafty, mappings, args.proxy_dir, server_dir, mods, tmpdir,
-                            (server_info or {}).get("server_id"), (server_info or {}).get("server_name"))
+                            (server_info or {}).get("server_id"), (server_info or {}).get("server_name"),
+                            releases)
 
     # ------------------------------------------------------------ version cible
     title("4. Version Minecraft visée")
     mrv = ModrinthVersions(MODRINTH_LOADERS[loader])
-    try:
-        versions = fetch_mc_versions(args.snapshots)
-    except Exception as e:
-        die("Impossible de récupérer la liste des versions : %s" % e)
     ids = [v["id"] for v in versions]
     release = {v["id"]: v.get("releaseTime") for v in versions}
     if current in ids:
@@ -2142,6 +2302,9 @@ def main(argv=None):
             target = proxy_fallback(proxy, target, best_ok)
             if target:
                 break
+            if ASSUME_YES:  # pas de réponse interactive possible : on ne boucle pas
+                say("Aucune version compatible avec le proxy retenue (--yes). Abandon, rien n'a été modifié.")
+                return 0
     else:
         if target not in ids:
             warn("'%s' n'est pas dans la liste officielle, on continue quand même." % target)
@@ -2158,6 +2321,11 @@ def main(argv=None):
     title("5. Compatibilité des mods avec %s" % target)
     extra = analyse_target(mods, loader, target, mrv, args.curseforge_key, args.allow_unstable)
     print_plan(mods, extra, target)
+    if propose_mod_replacements(mods, mrv, target, releases, args.allow_unstable):
+        extra = resolve_dependencies(mods, mrv, target)
+        say()
+        say("Plan mis à jour avec les remplaçants :")
+        print_plan(mods, extra, target)
 
     proxy_status = None
     if proxy:
@@ -2191,7 +2359,7 @@ def main(argv=None):
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     log = []
     proxy_clone = None
-    plugin_updates = [p for p in proxy.plugins if p.status == "update"] if proxy else []
+    plugin_updates = [p for p in proxy.plugins if p.status in ("update", "replace")] if proxy else []
     if proxy and (proxy.update_available or plugin_updates):
         say()
         say("Le proxy %s sera CLONÉ ; seul le clone est mis à jour, l'original reste intact." % proxy.name)

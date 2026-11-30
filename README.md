@@ -43,6 +43,11 @@
    commande de lancement mise à jour dans Crafty. Le proxy d'origine reste intact : la bascule
    consiste à arrêter le proxy et le serveur d'origine puis démarrer les deux clones, et le retour
    arrière à faire l'inverse.
+   **Plugins et mods anciens** : un plugin qui limite le proxy, ou un mod sans version pour la version
+   visée, est jugé « ancien » si son projet n'a pas été mis à jour depuis plus de 6 mois
+   (`--stale-months`) ou s'il a au moins 2 versions majeures de Minecraft de retard. Le script demande
+   alors s'il existe un remplaçant (fork, nouveau projet) et son lien Modrinth : le remplaçant est
+   vérifié, pris en compte dans le calcul du maximum, puis installé à la place de l'ancien (dans le clone).
 6. **Espace disque** : la taille du serveur est comparée à l'espace libre (copie + 20 % + 500 Mo).
 7. **Clonage** : clone le serveur dans Crafty (action `clone_server`, le clone est renommé
    `<nom> - MC <version>`) ou copie le dossier en mode local.
@@ -99,6 +104,7 @@ Options utiles :
 | `--no-server-jar` | Ne pas toucher au jar serveur |
 | `--proxy-dir DOSSIER` | Dossier d'un proxy Velocity hors Crafty (répétable) |
 | `--no-proxy` | Ne pas vérifier le proxy |
+| `--stale-months N` | Mois sans mise à jour au-delà desquels un mod/plugin est jugé ancien (défaut 6) |
 | `--dry-run` | Tout simuler, ni clone ni téléchargement |
 | `--snapshots` | Proposer aussi les snapshots |
 | `-y` | Valeurs par défaut partout (mais refuse de continuer si des mods sont incompatibles) |
