@@ -29,6 +29,26 @@ def make_jar(path, fabric_meta=None, extra=None):
             z.writestr(name, content)
 
 
+def jar_bytes(files):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for name, content in files.items():
+            z.writestr(name, content)
+    return buf.getvalue()
+
+
+def protocol_class(versions):
+    """Imitation minimale de ProtocolVersion.class : en-tête + chaînes UTF8 du constant pool."""
+    out = b"\xca\xfe\xba\xbe\x00\x00\x00\x41"
+    for v in ["MINECRAFT_1_21", "LEGACY"] + versions:
+        out += b"\x01\x00" + bytes([len(v)]) + v.encode()
+    return out
+
+
+def velocity_jar(versions):
+    return jar_bytes({mm.VELOCITY_PROTOCOL_CLASS: protocol_class(versions)})
+
+
 def read(path):
     with open(path, "rb") as f:
         return f.read()
@@ -94,7 +114,7 @@ class FakeApis(object):
             def b(n, time):
                 name = "velocity-3.4.0-SNAPSHOT-%d.jar" % n
                 url = "https://fill.example/" + name
-                self.new_content[url] = b"velocity-%d" % n
+                self.new_content[url] = velocity_jar(["1.21", "1.21.1", "1.21.2", "1.21.3"])
                 return {"id": n, "time": time + "T10:00:00Z", "channel": "ALPHA", "downloads": {
                     "server:default": {"name": name, "url": url, "checksums": {"sha256": "x"}}}}
             return [b(400, "2024-06-01"), b(450, "2025-01-10")]
@@ -161,7 +181,8 @@ class OfflineTest(unittest.TestCase):
                     'survie = "127.0.0.1:%d"\ntry = ["lobby"]\n[forced-hosts]\n' % port)
         with open(os.path.join(px, "logs", "latest.log"), "w") as f:
             f.write("[INFO]: Booting up Velocity 3.4.0-SNAPSHOT (git-1a2b3c4d-b400)...\n")
-        make_jar(os.path.join(px, "velocity-3.4.0-SNAPSHOT-400.jar"))
+        with open(os.path.join(px, "velocity-3.4.0-SNAPSHOT-400.jar"), "wb") as f:
+            f.write(velocity_jar(["1.20.6", "1.21", "1.21.1"]))
         via = os.path.join(px, "plugins", "ViaVersion-5.0.0.jar")
         make_jar(via, extra={"velocity-plugin.json": '{"id": "viaversion", "name": "ViaVersion", "version": "5.0.0"}'})
         self.apis.jars["viaversion"] = read(via)
@@ -274,15 +295,52 @@ class OfflineTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 mm.choose("Serveur", ["a", "b"])
 
-    def test_proxy_analysis(self):
+    def test_velocity_supported_versions(self):
+        jar = os.path.join(self.tmp, "v.jar")
+        with open(jar, "wb") as f:
+            f.write(velocity_jar(["1.21.2", "1.21.3", "26.1"]))
+        self.assertEqual(mm.velocity_supported_versions(jar), {"1.21.2", "1.21.3", "26.1"})
+        make_jar(jar)  # jar sans ProtocolVersion
+        self.assertIsNone(mm.velocity_supported_versions(jar))
+
+    def test_proxy_before_version_choice(self):
+        px = self.make_proxy()
+        code, out = self.run_main("--analyse-only", "--proxy-dir", px)
+        self.assertEqual(code, 0, out)
+        # Le proxy est analysé AVANT le choix de la version
+        self.assertLess(out.index("3. Proxy"), out.index("4. Version Minecraft visée"))
+        self.assertIn("Ce serveur y est déclaré sous : survie (port 25566)", out)
+        self.assertIn("Velocity en place : 3.4.0-SNAPSHOT, build 400 (du 2024-06-01)", out)
+        self.assertIn("accepte Minecraft 1.20.6 à 1.21.1", out)
+        self.assertIn("Dernier build disponible : 3.4.0-SNAPSHOT build 450", out)
+        self.assertIn("accepte Minecraft 1.21 à 1.21.3", out)
+        lines = out.splitlines()
+        i = next(n for n, l in enumerate(lines) if ") 1.21.4" in l)
+        self.assertIn("AUCUN build compatible", lines[i + 1])
+        j = next(n for n, l in enumerate(lines) if ") 1.21.3" in l)
+        self.assertIn("MISE À JOUR requise", lines[j + 1])
+        self.assertIn("Migration envisagée : fabric 1.21.1 -> 1.21.3", out)
+        self.assertIn("[MAJ] ViaVersion", out)
+        # Rien n'est installé pendant une analyse
+        self.assertTrue(os.path.exists(os.path.join(px, "velocity-3.4.0-SNAPSHOT-400.jar")))
+        self.assertFalse(os.path.exists(os.path.join(px, "velocity-3.4.0-SNAPSHOT-450.jar")))
+
+    def test_unsupported_choice_needs_confirmation(self):
+        px = self.make_proxy()
+        answers = iter(["1", "2"])   # 1.21.4 (refusé ensuite), puis 1.21.3
+        with mock.patch.object(mm, "ask", lambda q, d=None: next(answers) if q == "Version visée" else d):
+            code, out = self.run_main("--analyse-only", "--proxy-dir", px,
+                                      answers=lambda q, d=True: "quand même" not in q and d)
+        self.assertIn("Aucun build de Velocity n'accepte 1.21.4", out)
+        self.assertIn("Migration envisagée : fabric 1.21.1 -> 1.21.3", out)
+
+    def test_proxy_analysis_target(self):
         px = self.make_proxy()
         code, out = self.run_main("--target", "1.21.4", "--analyse-only", "--proxy-dir", px)
         self.assertEqual(code, 0, out)
-        self.assertIn("Ce serveur y est déclaré sous : survie (port 25566)", out)
-        self.assertIn("Velocity en place : 3.4.0-SNAPSHOT, build 400 (du 2024-06-01)", out)
-        self.assertIn("ANTÉRIEUR à la sortie de 1.21.4", out)
-        self.assertIn("Dernier build disponible : 3.4.0-SNAPSHOT build 450", out)
-        self.assertIn("[MAJ] ViaVersion", out)
+        self.assertIn("AUCUN build de Velocity n'accepte encore 1.21.4", out)
+        code, out = self.run_main("--target", "1.21.3", "--analyse-only", "--proxy-dir", px)
+        self.assertIn("Le Velocity en place n'accepte PAS 1.21.3", out)
         self.assertIn("[OK] Espace suffisant.", out)
         self.assertTrue(os.path.exists(os.path.join(px, "velocity-3.4.0-SNAPSHOT-400.jar")))
 

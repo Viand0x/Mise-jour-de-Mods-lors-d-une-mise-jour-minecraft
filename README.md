@@ -16,12 +16,16 @@
    une version compatible avec la version visée et le loader, et repère les dépendances requises manquantes.
    La version stable est toujours préférée ; pour un mod qui n'existe qu'en bêta/alpha, le script
    demande s'il faut la prendre ou retirer le mod du clone.
-5. **Proxy Velocity** : le script retrouve le proxy qui déclare ce serveur dans son `velocity.toml`
-   (parmi les serveurs Crafty, ou via `--proxy-dir`), lit sa version et son build, et vérifie via l'API
-   de PaperMC si ce build est antérieur à la sortie de la version visée. Les plugins du proxy
-   (ViaVersion…) sont vérifiés sur Modrinth. Il propose de mettre à jour le proxy **avant** la migration :
-   arrêt, sauvegarde des anciens fichiers dans `maj_proxy_<date>/`, nouveau jar et plugins,
-   commande de lancement mise à jour dans Crafty, redémarrage.
+5. **Proxy Velocity** (vérifié **avant** le choix de la version visée) : le script retrouve le proxy
+   qui déclare ce serveur dans son `velocity.toml` (parmi les serveurs Crafty, ou via `--proxy-dir`),
+   lit dans le jar en place la liste exacte des versions de Minecraft qu'il accepte (classe
+   `ProtocolVersion`), télécharge le dernier build (API PaperMC) dans un dossier temporaire et lit
+   la sienne. Au choix de la version visée, chaque version indique : proxy OK, mise à jour du proxy
+   requise, ou aucun build compatible ; ces dernières ne sont jamais proposées par défaut et
+   demandent une confirmation. Les plugins du proxy (ViaVersion…) sont vérifiés sur Modrinth.
+   Le script propose ensuite de mettre à jour le proxy **avant** la migration : arrêt, sauvegarde
+   des anciens fichiers dans `maj_proxy_<date>/`, nouveau jar et plugins, commande de lancement
+   mise à jour dans Crafty, redémarrage.
 6. **Espace disque** : la taille du serveur est comparée à l'espace libre (copie + 20 % + 500 Mo).
 7. **Clonage** : clone le serveur dans Crafty (action `clone_server`, le clone est renommé
    `<nom> - MC <version>`) ou copie le dossier en mode local.
@@ -84,9 +88,9 @@ Options utiles :
 
 ## Limites
 
-- Proxy : seul Velocity est géré. La compatibilité est déduite de la date du build par rapport à la sortie
-  de la version de Minecraft : un build postérieur est « probablement compatible », à confirmer
-  au premier démarrage. Mettre à jour le proxy déconnecte tous les joueurs de tous les serveurs derrière lui.
+- Proxy : seul Velocity est géré. Si la classe `ProtocolVersion` est introuvable dans le jar,
+  la compatibilité est déduite de la date du build (« probablement OK »), à confirmer au démarrage.
+  Mettre à jour le proxy déconnecte tous les joueurs de tous les serveurs derrière lui.
 - Le clone garde le port de l'original : pour basculer, arrêter l'original puis démarrer le clone
   (l'entrée du proxy n'a pas à changer).
 
