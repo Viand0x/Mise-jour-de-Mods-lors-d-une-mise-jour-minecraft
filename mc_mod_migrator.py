@@ -869,6 +869,7 @@ class Proxy(object):
         self.supported_installed = None  # versions MC acceptées par le jar en place (set) ou None
         self.candidates = []             # builds plus récents évalués (dicts, avec "supported" et "local")
         self.api_ok = False              # l'API PaperMC a répondu
+        self.plugin_mrv = None
         self.latest = None         # build choisi pour la mise à jour (un des candidats)
         self.update_available = False
 
@@ -1142,11 +1143,37 @@ PROXY_LABEL = {
     "ok?": "proxy probablement OK",
     "maj": "proxy : MISE À JOUR requise (build stable disponible)",
     "maj_instable": "proxy : MISE À JOUR requise (seulement en snapshot/expérimental)",
-    "non": "proxy : AUCUN build compatible",
+    "non": "proxy : AUCUN build de Velocity compatible",
+    "plugins": "proxy : plugin(s) pas encore compatible(s)",
     "?": "proxy : inconnu",
 }
 # Pour le choix par défaut de la version visée : un proxy stable passe avant tout
-PROXY_RANK = {"ok": 2, "ok?": 2, "maj": 2, "maj_instable": 1, "?": 1, "non": 0}
+PROXY_RANK = {"ok": 2, "ok?": 2, "maj": 2, "maj_instable": 1, "?": 1, "non": 0, "plugins": 0}
+PROXY_BLOCKING = ("non", "plugins")
+
+
+def proxy_label(px, version, status):
+    label = PROXY_LABEL[status]
+    if status == "plugins":
+        label += " : " + ", ".join(p.display_name for p in proxy_blockers(px, version))
+    return label
+
+
+def proxy_fallback(px, target, best):
+    """Version visée refusée par le proxy : avertit et propose la plus haute version compatible.
+    Renvoie la version retenue, ou None pour reposer la question."""
+    if velocity_support(px, target) == "non":
+        why = "aucun build de Velocity ne l'accepte"
+    else:
+        why = "plugin(s) pas encore compatible(s) : %s" % ", ".join(
+            "%s (jusqu'à %s)" % (p.display_name, p.declared_max) for p in proxy_blockers(px, target))
+    warn("Le proxy %s n'accepte pas %s (%s). Le serveur risque d'être INACCESSIBLE via le proxy."
+         % (px.name, target, why))
+    if best and ask_yes_no("Prendre plutôt %s, la version la plus haute compatible avec le proxy ?" % best, True):
+        return best
+    if ask_yes_no("Garder quand même %s, en sachant que le serveur risque d'être inaccessible ?" % target, False):
+        return target
+    return None
 
 
 def proxy_builds_for(px, version):
@@ -1158,6 +1185,15 @@ def proxy_builds_for(px, version):
 
 
 def proxy_support(px, version, release_time=None):
+    """Statut du proxy (Velocity + plugins) pour `version` : celui de Velocity, ou 'plugins'
+    si Velocity convient mais qu'un plugin n'est pas encore déclaré compatible."""
+    st = velocity_support(px, version, release_time)
+    if st != "non" and proxy_blockers(px, version):
+        return "plugins"
+    return st
+
+
+def velocity_support(px, version, release_time=None):
     """'ok' : le Velocity en place l'accepte ; 'maj' / 'maj_instable' : un build plus récent
     (stable / seulement instable) l'accepte ; 'non' : aucun build ; 'ok?' / '?' : date / inconnu."""
     if px.supported_installed is not None:
@@ -1196,12 +1232,29 @@ def choose_proxy_build(px, target):
     return True
 
 
-def proxy_plugins(px, target):
+RELEASE_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?$")
+
+
+def _max_release(versions):
+    vs = [v for v in versions if RELEASE_RE.match(v)]
+    return max(vs, key=_version_key) if vs else None
+
+
+def _le(a, b):
+    return _version_key(a) <= _version_key(b)
+
+
+def scan_proxy_plugins(px):
+    """Identifie les plugins du proxy sur Modrinth et la version de Minecraft la plus haute
+    que chacun déclare (toutes versions du plugin confondues)."""
+    px.plugin_mrv = ModrinthVersions(["velocity"])
     pdir = os.path.join(px.dir, "plugins")
     if not os.path.isdir(pdir):
         return
     px.plugins = [Mod(os.path.join(pdir, f)) for f in sorted(os.listdir(pdir), key=str.lower)
                   if f.lower().endswith(".jar") and os.path.isfile(os.path.join(pdir, f))]
+    for p in px.plugins:
+        p.declared_max, p.agnostic, p.status = None, False, "unknown"
     if not px.plugins:
         return
     try:
@@ -1209,22 +1262,86 @@ def proxy_plugins(px, target):
     except Exception as e:
         warn("Plugins du proxy : Modrinth injoignable (%s)" % e)
         return
-    mrv = ModrinthVersions(["velocity"])
     for p in px.plugins:
-        p.status, p.new = "unknown", None
         if p.source != "modrinth":
             continue
-        if target in p.current_game_versions:
+        try:
+            allv = px.plugin_mrv.all(p.project_id)
+        except Exception as e:
+            warn("%s : versions indisponibles (%s)" % (p.display_name, e))
+            continue
+        declared = {g for v in allv for g in (v.get("game_versions") or [])}
+        p.declared_max = _max_release(declared)
+        p.agnostic = not declared
+
+
+def plugin_supports(p, version):
+    """True / False selon la version de Minecraft la plus haute déclarée par le plugin,
+    None si on ne peut pas le savoir (plugin absent de Modrinth)."""
+    if p.source != "modrinth":
+        return None
+    if getattr(p, "agnostic", False):
+        return True
+    if not getattr(p, "declared_max", None):
+        return None
+    return _le(version, p.declared_max)
+
+
+def proxy_blockers(px, version):
+    return [p for p in px.plugins if plugin_supports(p, version) is False]
+
+
+def proxy_max(px):
+    """Version de Minecraft la plus haute atteignable avec ce proxy (Velocity + plugins),
+    et ce qui la limite. Renvoie (version ou None, [noms])."""
+    supported = set(px.supported_installed or [])
+    for c in px.candidates:
+        supported |= set(c.get("supported") or [])
+    limits = []
+    vmax = _max_release(supported)
+    if vmax:
+        limits.append((vmax, "Velocity"))
+    for p in px.plugins:
+        if plugin_supports(p, "0.0") and p.declared_max and not p.agnostic:
+            limits.append((p.declared_max, p.display_name))
+    if not limits:
+        return None, []
+    low = min((v for v, _n in limits), key=_version_key)
+    return low, [n for v, n in limits if _version_key(v) == _version_key(low)]
+
+
+def plan_proxy_plugins(px, target):
+    """Choisit la version de chaque plugin pour `target`."""
+    for p in px.plugins:
+        p.new = None
+        sup = plugin_supports(p, target)
+        if sup is None:
+            p.status = "unknown"
+            continue
+        if sup is False:
+            p.status = "too_old"
+            continue
+        cur_max = _max_release(p.current_game_versions)
+        if target in p.current_game_versions or (cur_max and _le(target, cur_max)):
             p.status = "same"
             continue
         try:
-            stable, latest = mrv.for_target(p.project_id, target)
+            stable, latest = px.plugin_mrv.for_target(p.project_id, target)
+            v = stable or latest
+            if not v:
+                # Version non listée telle quelle mais couverte (ex. 1.21.10 entre 1.21.9 et 1.21.11) :
+                # on prend la plus récente qui déclare au moins cette version, stable de préférence.
+                allv = [x for x in px.plugin_mrv.all(p.project_id)
+                        if p.agnostic or (_max_release(x.get("game_versions") or [])
+                                          and _le(target, _max_release(x["game_versions"])))]
+                allv.sort(key=lambda x: (x.get("version_type") == "release", _ts(x.get("date_published"))),
+                          reverse=True)
+                v = allv[0] if allv else None
         except Exception as e:
             warn("%s : %s" % (p.display_name, e))
-            stable, latest = None, None
-        v = stable or latest
+            v = None
         if not v:
-            p.status = "no_info"
+            p.status = "too_old"
             continue
         p.new = _modrinth_file(v)
         p.status = "same" if p.new["hashes"].get("sha1") == p.sha1 else "update"
@@ -1248,10 +1365,28 @@ def print_proxy(px, port):
                 build_kind(c), version_range(c.get("supported") or []) if c.get("supported") else "?"))
     elif px.api_ok:
         say("  [OK] Velocity est déjà au dernier build.")
+    if px.plugins:
+        say("  Plugins :")
+        for p in px.plugins:
+            if p.source != "modrinth":
+                info = "absent de Modrinth : compatibilité non vérifiable automatiquement"
+            elif p.agnostic:
+                info = "ne dépend pas de la version de Minecraft"
+            elif p.declared_max:
+                info = "déclaré jusqu'à Minecraft %s" % p.declared_max
+            else:
+                info = "versions indisponibles"
+            say("    %-28s %-18s %s" % (short(p.display_name, 28), short(p.display_version, 18), info))
+    top, by = proxy_max(px)
+    if top:
+        say("  => Minecraft maximal avec ce proxy : %s (limité par : %s)" % (top, ", ".join(by)))
+    unknown = [p.display_name for p in px.plugins if p.source != "modrinth"]
+    if unknown:
+        say("     (sans compter : %s, non vérifiable)" % ", ".join(unknown))
 
 
 def print_proxy_target(px, target, release_time):
-    st = proxy_support(px, target, release_time)
+    st = velocity_support(px, target, release_time)
     if st == "ok":
         say("[OK] Le Velocity en place accepte déjà %s." % target)
     elif st == "ok?":
@@ -1267,19 +1402,22 @@ def print_proxy_target(px, target, release_time):
     if px.plugins:
         say("Plugins du proxy :")
         for p in px.plugins:
-            label = {"update": "[MAJ]", "same": "[ = ]", "no_info": "[ ? ]"}.get(p.status, "[ ? ]")
+            label = {"update": "[MAJ]", "same": "[ = ]", "too_old": "[ X ]"}.get(p.status, "[ ? ]")
             if p.status == "update":
                 info = "-> %s" % p.new["version_number"]
                 if is_unstable(p.new):
                     info += " (%s)" % p.new["version_type"]
             elif p.status == "same":
                 info = "déjà compatible"
-            elif p.status == "no_info":
-                info = "aucune version déclarée pour %s : à vérifier" % target
+            elif p.status == "too_old":
+                info = "PAS ENCORE compatible avec %s (déclaré jusqu'à %s)" % (target, p.declared_max)
             else:
-                info = "non identifié : à vérifier"
+                info = "absent de Modrinth : compatibilité non vérifiable automatiquement"
             say("  %s %-28s %-18s %s" % (label, short(p.display_name, 28), short(p.display_version, 18), info))
-    return st
+        if any(p.status == "too_old" for p in px.plugins):
+            warn("Au moins un plugin du proxy n'est pas compatible avec %s : le serveur risque d'être "
+                 "inaccessible via le proxy." % target)
+    return proxy_support(px, target, release_time)
 
 
 def check_proxy(crafty, mappings, proxy_dirs, server_dir, mods, tmpdir, self_id=None, self_name=None):
@@ -1349,8 +1487,9 @@ def check_proxy(crafty, mappings, proxy_dirs, server_dir, mods, tmpdir, self_id=
             return None
         px, entry = matches[idx]
     px.entries = [entry]
-    say("Vérification de Velocity (version en place et dernier build)…")
+    say("Vérification de Velocity (version en place et builds plus récents) et de ses plugins…")
     assess_proxy(px, tmpdir)
+    scan_proxy_plugins(px)
     print_proxy(px, port)
     return px
 
@@ -1961,6 +2100,7 @@ def main(argv=None):
             say("Récupération des versions des mods sur Modrinth…")
             scores, total = survey_versions(mods, mrv, shown[: args.survey])
         support = {v: proxy_support(proxy, v, release.get(v)) for v in shown} if proxy else {}
+        best_ok = next((v for v in shown if support.get(v) not in PROXY_BLOCKING), None)
         labels = []
         pad = "\n" + " " * 17
         for v in shown:
@@ -1970,18 +2110,22 @@ def main(argv=None):
                 label = "%-10s %2d stables, %2d bêta/alpha seulement, %2d absents  (sur %d)" % (
                     v, len(s["stable"]), len(s["unstable"]), len(s["absent"]), total)
             if proxy:
-                label += pad + PROXY_LABEL[support[v]]
+                label += pad + proxy_label(proxy, v, support[v])
             if s is not None and s["unstable"]:
                 label += pad + "bêta/alpha : " + ", ".join(
                     n if t == "beta" else "%s (%s)" % (n, t) for n, t in s["unstable"])
             if s is not None and s["absent"]:
                 label += pad + "absents    : " + ", ".join(s["absent"])
             labels.append(label)
+        if proxy:
+            top, by = proxy_max(proxy)
+            if top:
+                say("Avec le proxy %s, Minecraft %s au maximum (limité par : %s)." % (proxy.name, top, ", ".join(by)))
         say("Versions plus récentes que %s (mods identifiés sur Modrinth) :" % current)
         default = 0
         # Par défaut : on écarte les versions qu'aucun build du proxy n'accepte, puis la plus récente
         # parmi celles qui couvrent le plus de mods, en privilégiant les stables.
-        candidates = [v for v in shown if support.get(v) != "non"] or shown
+        candidates = [v for v in shown if support.get(v) not in PROXY_BLOCKING] or shown
         if scores or support:
             def key(v):
                 s = scores.get(v) or {"stable": [], "unstable": []}
@@ -1993,14 +2137,21 @@ def main(argv=None):
             default = shown.index(candidates[0])
         while True:
             target = shown[choose("Version visée", labels, default)]
-            if not proxy or support.get(target) != "non":
+            if not proxy or support.get(target) not in PROXY_BLOCKING:
                 break
-            warn("Aucun build de Velocity n'accepte %s : les joueurs ne pourront pas se connecter via %s."
-                 % (target, proxy.name))
-            if ask_yes_no("Choisir quand même %s ?" % target, False):
+            target = proxy_fallback(proxy, target, best_ok)
+            if target:
                 break
-    elif target not in ids:
-        warn("'%s' n'est pas dans la liste officielle, on continue quand même." % target)
+    else:
+        if target not in ids:
+            warn("'%s' n'est pas dans la liste officielle, on continue quand même." % target)
+        if proxy and proxy_support(proxy, target, release.get(target)) in PROXY_BLOCKING:
+            best_ok = next((v for v in newer if proxy_support(proxy, v, release.get(v)) not in PROXY_BLOCKING),
+                           None)
+            target = proxy_fallback(proxy, target, best_ok)
+            if not target:
+                say("Abandon. Rien n'a été modifié.")
+                return 0
     say("Migration envisagée : %s %s -> %s" % (loader, current, target))
 
     # ----------------------------------------------------------------- analyse
@@ -2011,7 +2162,7 @@ def main(argv=None):
     proxy_status = None
     if proxy:
         title("6. Proxy %s pour %s" % (proxy.name, target))
-        proxy_plugins(proxy, target)
+        plan_proxy_plugins(proxy, target)
         proxy_status = print_proxy_target(proxy, target, release.get(target))
 
     # ------------------------------------------------------------ espace disque

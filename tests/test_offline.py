@@ -94,7 +94,8 @@ class FakeApis(object):
                     self.version(OLDMOD, "2.0", b"old-new", ["1.21.3"], date="2026-02-01"),
                     self.version(OLDMOD, "1.0", self.jars["oldmod"], ["1.21.1"], date="2025-01-01")]
         if pid == VIAVERSION:
-            return [self.version(VIAVERSION, "5.2.0", b"via-new", ["1.21.3", "1.21.4"], date="2026-02-01"),
+            top = getattr(self, "via_max", ["1.21.3", "1.21.4"])
+            return [self.version(VIAVERSION, "5.2.0", b"via-new", top, date="2026-02-01"),
                     self.version(VIAVERSION, "5.0.0", self.jars["viaversion"], ["1.21.1"], date="2025-01-01")]
         if pid == FABRIC_API:
             return [self.version(FABRIC_API, "0.110.0", b"fabric-api", ["1.21.3", "1.21.4"])]
@@ -347,12 +348,36 @@ class OfflineTest(unittest.TestCase):
                 res["versions"]["4.0.0"] = ["4.0.0"]
             return res
         self.apis = mock.Mock(side_effect=no_41, download=self.apis.download)
-        answers = iter(["1", "2"])   # 1.21.4 (refusé ensuite), puis 1.21.3
-        with mock.patch.object(mm, "ask", lambda q, d=None: next(answers) if q == "Version visée" else d):
-            code, out = self.run_main("--analyse-only", "--proxy-dir", px,
-                                      answers=lambda q, d=True: "quand même" not in q and d)
-        self.assertIn("Aucun build de Velocity n'accepte 1.21.4", out)
+        # 1.21.4 choisi -> avertissement, et la version compatible est proposée (acceptée)
+        with mock.patch.object(mm, "ask", lambda q, d=None: "1" if q == "Version visée" else d):
+            code, out = self.run_main("--analyse-only", "--proxy-dir", px)
+        self.assertIn("proxy : AUCUN build de Velocity compatible", out)
+        self.assertIn("Le proxy proxy n'accepte pas 1.21.4 (aucun build de Velocity ne l'accepte). "
+                      "Le serveur risque d'être INACCESSIBLE via le proxy.", out)
+        self.assertIn("Prendre plutôt 1.21.3, la version la plus haute compatible avec le proxy ?", out)
         self.assertIn("Migration envisagée : fabric 1.21.1 -> 1.21.3", out)
+        # Refus de la proposition, puis on garde quand même 1.21.4
+        with mock.patch.object(mm, "ask", lambda q, d=None: "1" if q == "Version visée" else d):
+            code, out = self.run_main("--analyse-only", "--proxy-dir", px,
+                                      answers=lambda q, d=True: "Prendre plutôt" not in q)
+        self.assertIn("Migration envisagée : fabric 1.21.1 -> 1.21.4", out)
+
+    def test_plugin_limits_proxy_max(self):
+        px = self.make_proxy()
+        self.apis.via_max = ["1.21.2", "1.21.3"]   # Velocity 4.1 accepte 1.21.4, mais pas ViaVersion
+        code, out = self.run_main("--analyse-only", "--proxy-dir", px)
+        self.assertEqual(code, 0, out)
+        self.assertIn("ViaVersion                   5.0.0              déclaré jusqu'à Minecraft 1.21.3", out)
+        self.assertIn("=> Minecraft maximal avec ce proxy : 1.21.3 (limité par : ViaVersion)", out)
+        self.assertIn("proxy : plugin(s) pas encore compatible(s) : ViaVersion", out)
+        self.assertIn("Migration envisagée : fabric 1.21.1 -> 1.21.3", out)
+        self.assertNotIn("à vérifier", out)
+        # Version forcée au-delà : avertissement + proposition
+        code, out = self.run_main("--target", "1.21.4", "--analyse-only", "--proxy-dir", px,
+                                  answers=lambda q, d=True: d if "Prendre" not in q and "Garder" not in q
+                                  else False)
+        self.assertIn("plugin(s) pas encore compatible(s) : ViaVersion (jusqu'à 1.21.3)", out)
+        self.assertIn("Abandon", out)
 
     def test_proxy_analysis_target(self):
         px = self.make_proxy()

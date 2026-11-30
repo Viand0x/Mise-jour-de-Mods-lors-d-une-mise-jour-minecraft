@@ -30,7 +30,13 @@
    stable est privilégié pour le choix par défaut, et une version sans build compatible demande
    une confirmation. Au moment de la mise à jour, le build est choisi dans la liste (recommandé :
    le plus stable, de préférence dans la même version majeure ; un changement de version
-   majeure est signalé). Les plugins du proxy (ViaVersion…) sont vérifiés sur Modrinth.
+   majeure est signalé).
+   Les plugins du proxy sont analysés en même temps (version de Minecraft la plus haute déclarée sur
+   Modrinth) : le script annonce la **version de Minecraft maximale atteignable avec ce proxy** et ce
+   qui la limite (Velocity ou tel plugin). Une version au-delà n'est jamais proposée par défaut ; si
+   elle est choisie quand même, le script avertit que le serveur risque d'être inaccessible et
+   propose la version la plus haute compatible. Seuls les plugins absents de Modrinth restent
+   « non vérifiables ». Les plugins du proxy (ViaVersion…) sont vérifiés sur Modrinth.
    Le script propose ensuite de **cloner** le proxy **avant** la migration du serveur : Crafty exige
    qu'il soit arrêté le temps de la copie, il est redémarré tel quel juste après. Seul le clone
    (renommé `<proxy> - MC <version>`) reçoit le nouveau Velocity et les plugins à jour, avec sa
