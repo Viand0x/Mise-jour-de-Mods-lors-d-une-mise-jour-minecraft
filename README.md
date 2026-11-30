@@ -51,6 +51,9 @@
    Un plugin absent de Modrinth (compatibilité non vérifiable) peut être retiré du clone du proxy
    (proposé par défaut) : il est conservé à part pour être réinstallé à la main. Les plugins qui
    n'existent qu'en bêta/alpha pour la version visée demandent confirmation, comme les mods.
+   Si la version **installée** d'un plugin ne déclare pas la version visée alors qu'une version plus
+   récente la déclare, sa mise à jour est jugée **nécessaire** (même si Velocity convient déjà) : le
+   proxy est marqué « mise à jour de plugin(s) requise » et le clone du proxy est proposé par défaut.
 6. **Espace disque** : la taille du serveur est comparée à l'espace libre (copie + 20 % + 500 Mo).
 7. **Clonage** : clone le serveur dans Crafty (action `clone_server`, le clone est renommé
    `<nom> - MC <version>`) ou copie le dossier en mode local.
@@ -120,7 +123,8 @@ Options utiles :
 Le clone est nommé `<nom d'origine> - MC <version visée>`. Si le serveur (ou le proxy) a déjà été migré
 avec le script, les suffixes `- MC <version>` et `(Copy)` sont d'abord retirés :
 « Fabric 1.21.6 - MC 26.1.2 » migré en 26.3 donne « Fabric 1.21.6 - MC 26.3 ». En mode dossier local,
-`survie_26.1.2` donne `survie_26.3`.
+`survie_26.1.2` donne `survie_26.3`. Si un serveur Crafty porte déjà ce nom, `#2`, `#3`… est ajouté
+(et retiré à la migration suivante).
 
 ## Limites
 

@@ -642,6 +642,110 @@ class OfflineTest(unittest.TestCase):
         self.assertEqual(mm.clone_dir("/srv/survie_1.21.3/", "1.21.4"), "/srv/survie_1.21.4")
         self.assertEqual(mm.clone_dir("/srv/serveur-26", "26.1"), "/srv/serveur-26_26.1")
 
+    def test_unique_names(self):
+        crafty = mock.Mock()
+        crafty.servers.return_value = [{"server_id": "a", "server_name": "proxyfifi - MC 26.1.2"},
+                                       {"server_id": "b", "server_name": "proxyfifi - MC 26.1.2 #2"}]
+        self.assertEqual(mm.unique_name(crafty, "proxyfifi - MC 26.1.2"), "proxyfifi - MC 26.1.2 #3")
+        self.assertEqual(mm.unique_name(crafty, "proxyfifi - MC 26.1.2", ignore_id="a"), "proxyfifi - MC 26.1.2")
+        self.assertEqual(mm.clone_name("proxyfifi - MC 26.1.2 #2", "26.3"), "proxyfifi - MC 26.3")
+
+    def test_plugin_update_required_even_if_velocity_ok(self):
+        """Cas Geyser : Velocity accepte déjà la version visée, mais la version INSTALLÉE d'un plugin
+        ne la déclare pas ; seule une bêta plus récente la déclare."""
+        px = self.make_proxy()
+        with open(os.path.join(px, "velocity-3.4.0-SNAPSHOT-400.jar"), "wb") as f:
+            f.write(velocity_jar(["1.21.1", "1.21.3"]))           # Velocity en place : déjà OK pour 1.21.3
+        self.apis.via_type = "beta"
+        asked = []
+        code, out = self.run_main("--analyse-only", "--proxy-dir", px)
+        lines = out.splitlines()
+        j = next(n for n, l in enumerate(lines) if ") 1.21.3" in l)
+        self.assertIn("proxy : MISE À JOUR de plugin(s) requise : ViaVersion", lines[j + 1])
+        code, out = self.run_main("--target", "1.21.3", "--proxy-dir", px,
+                                  answers=lambda q, d=True: asked.append((q, d)) or True)
+        self.assertEqual(code, 0, out)
+        self.assertIn("Plugin ViaVersion : la version installée (5.0.0, déclarée jusqu'à Minecraft 1.21.1) "
+                      "n'est pas prévue pour 1.21.3, sa mise à jour est NÉCESSAIRE.", out)
+        proxy_q = [d for q, d in asked if q.startswith("Créer le clone")]
+        self.assertEqual(proxy_q, [True])                           # oui par défaut
+        self.assertTrue(any(q.startswith("Plugin ViaVersion : prendre la beta 5.2.0 ? (sans elle, ViaVersion "
+                                         "5.0.0 (déclaré jusqu'à 1.21.1) n'est pas prévu pour 1.21.3)")
+                            for q, d in asked), asked)
+        self.assertEqual(os.listdir(os.path.join(px + "_1.21.3", "plugins")), ["P1OZGk5p-5.2.0.jar"])
+
+    def make_fake_crafty(self, px, existing=()):
+        tmp = self.tmp
+        srv = self.srv
+
+        class FakeCrafty(object):
+            def __init__(self, *a, **kw):
+                self.token = None
+                self.items = {
+                    "srv": {"server_id": "srv", "server_name": "Survie", "path": srv,
+                            "executable": "fabric-server-launch.jar",
+                            "execution_command": "java -Xmx2G -jar fabric-server-launch.jar nogui"},
+                    "prx": {"server_id": "prx", "server_name": "Proxy", "path": px,
+                            "executable": "velocity.jar", "execution_command": "java -jar velocity.jar"},
+                }
+                for i, name in enumerate(existing):
+                    self.items["old%d" % i] = {"server_id": "old%d" % i, "server_name": name,
+                                               "path": "/nulle/part"}
+                self.patches = []
+
+            def servers(self):
+                return [dict(v) for v in self.items.values()]
+
+            def server(self, sid):
+                return dict(self.items[sid])
+
+            def stats(self, sid):
+                return {"running": False, "version": ""}
+
+            def action(self, sid, action, timeout=60):
+                return {}
+
+            def stop_and_wait(self, sid):
+                return True
+
+            def clone(self, sid):
+                new_id = "clone-%s" % sid
+                path = os.path.join(tmp, new_id)
+                shutil.copytree(self.items[sid]["path"], path)
+                self.items[new_id] = dict(self.items[sid], server_id=new_id, path=path,
+                                          server_name=self.items[sid]["server_name"] + " (Copy)")
+                return new_id
+
+            def patch(self, sid, fields):
+                self.patches.append((sid, fields))
+                self.items[sid].update(fields)
+        return FakeCrafty
+
+    def test_full_migration_with_crafty(self):
+        px = self.make_proxy()
+        os.rename(os.path.join(px, "velocity-3.4.0-SNAPSHOT-400.jar"), os.path.join(px, "velocity.jar"))
+        os.rename(os.path.join(self.srv, "fabric-server-mc.1.21.1-loader.0.16.0-launcher.1.0.1.jar"),
+                  os.path.join(self.srv, "fabric-server-launch.jar"))
+        Fake = self.make_fake_crafty(px, existing=["Survie - MC 1.21.3"])
+        fake = Fake()
+        out = io.StringIO()
+        with mock.patch.object(mm, "Crafty", lambda *a, **kw: fake), \
+                mock.patch.object(mm, "http_request", self.apis), \
+                mock.patch.object(mm, "download_file", self.apis.download), \
+                mock.patch.object(mm, "ask_yes_no", lambda q, d=True: True), redirect_stdout(out):
+            code = mm.main(["--crafty-url", "https://crafty", "--crafty-token", "x", "--crafty-server", "srv",
+                            "--target", "1.21.3", "-y"])
+        out = out.getvalue()
+        self.assertEqual(code, 0, out)
+        names = sorted(v["server_name"] for v in fake.items.values())
+        self.assertIn("Proxy - MC 1.21.3", names)
+        self.assertIn("Survie - MC 1.21.3 #2", names)              # « Survie - MC 1.21.3 » existait déjà
+        # Aucun changement de commande de lancement : les jars gardent leur nom
+        self.assertEqual([f for _sid, f in fake.patches if "execution_command" in f or "executable" in f], [])
+        self.assertEqual(read(os.path.join(self.tmp, "clone-srv", "fabric-server-launch.jar")), b"fabric-launcher")
+        self.assertEqual(mm.velocity_supported_versions(os.path.join(self.tmp, "clone-prx", "velocity.jar")),
+                         {"1.21", "1.21.1", "1.21.2", "1.21.3"})
+
     def test_launch_jar_name(self):
         self.assertEqual(mm.launch_jar_name("java -Xms1024M -Xmx2048M -jar fabric-server-launch.jar nogui"),
                          "fabric-server-launch.jar")

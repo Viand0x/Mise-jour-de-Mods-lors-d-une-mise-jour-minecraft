@@ -1254,10 +1254,13 @@ PROXY_LABEL = {
     "maj_instable": "proxy : MISE À JOUR requise (seulement en snapshot/expérimental)",
     "non": "proxy : AUCUN build de Velocity compatible",
     "plugins": "proxy : plugin(s) pas encore compatible(s)",
+    "maj_plugins": "proxy : MISE À JOUR de plugin(s) requise",
     "?": "proxy : inconnu",
 }
 # Pour le choix par défaut de la version visée : un proxy stable passe avant tout
-PROXY_RANK = {"ok": 2, "ok?": 2, "maj": 2, "maj_instable": 1, "?": 1, "non": 0, "plugins": 0}
+PROXY_RANK = {"ok": 2, "ok?": 2, "maj": 2, "maj_instable": 1, "?": 1, "non": 0, "plugins": 0,
+              "maj_plugins": 2}
+PROXY_UPDATE_NEEDED = ("maj", "maj_instable", "maj_plugins")
 PROXY_BLOCKING = ("non", "plugins")
 
 
@@ -1265,6 +1268,8 @@ def proxy_label(px, version, status):
     label = PROXY_LABEL[status]
     if status == "plugins":
         label += " : " + ", ".join(plugin_name(p) for p in proxy_blockers(px, version))
+    elif status == "maj_plugins":
+        label += " : " + ", ".join(plugin_name(p) for p in plugins_needing_update(px, version))
     return label
 
 
@@ -1299,6 +1304,8 @@ def proxy_support(px, version, release_time=None):
     st = velocity_support(px, version, release_time)
     if st != "non" and proxy_blockers(px, version):
         return "plugins"
+    if st in ("ok", "ok?") and plugins_needing_update(px, version):
+        return "maj_plugins"
     return st
 
 
@@ -1429,6 +1436,25 @@ def plugin_name(p):
     if getattr(p, "replacement", None):
         return "%s (remplace %s)" % (p.replacement.get("title"), p.display_name)
     return p.display_name
+
+
+def installed_max(p):
+    """Version de Minecraft la plus haute déclarée par la version INSTALLÉE du plugin."""
+    return _max_release(p.current_game_versions or [])
+
+
+def plugin_needs_update(p, version):
+    """La version installée ne déclare pas `version`, mais le projet (ou son remplaçant) oui :
+    la mise à jour du plugin est nécessaire, pas seulement conseillée."""
+    if getattr(p, "replacement", None):
+        return plugin_supports(p, version) is True
+    cur = installed_max(p)
+    return (plugin_supports(p, version) is True and not getattr(p, "agnostic", False)
+            and cur is not None and not _le(version, cur))
+
+
+def plugins_needing_update(px, version):
+    return [p for p in px.plugins if plugin_needs_update(p, version)]
 
 
 def proxy_blockers(px, version):
@@ -1569,6 +1595,12 @@ def print_proxy_target(px, target, release_time):
             else:
                 info = "absent de Modrinth : non vérifiable, son retrait du clone sera proposé"
             say("  %s %-28s %-18s %s" % (label, short(p.display_name, 28), short(p.display_version, 18), info))
+        for p in plugins_needing_update(px, target):
+            if p.replacement:
+                continue
+            warn("Plugin %s : la version installée (%s, déclarée jusqu'à Minecraft %s) n'est pas prévue pour "
+                 "%s, sa mise à jour est NÉCESSAIRE." % (p.display_name, p.display_version, installed_max(p),
+                                                         target))
         if any(p.status == "too_old" for p in px.plugins):
             warn("Au moins un plugin du proxy n'est pas compatible avec %s : le serveur risque d'être "
                  "inaccessible via le proxy." % target)
@@ -1674,8 +1706,13 @@ def confirm_proxy_plugins(px, target, allow_unstable=False):
     if not allow_unstable:
         for p in px.plugins:
             if p.status in ("update", "replace") and is_unstable(p.new):
-                if not ask_yes_no("Plugin %s : prendre la %s %s ? (sinon il reste en %s dans le clone)" % (
-                        plugin_name(p), p.new["version_type"], p.new["version_number"], p.display_version), True):
+                if plugin_needs_update(p, target) and not p.replacement:
+                    risk = ("sans elle, %s %s (déclaré jusqu'à %s) n'est pas prévu pour %s"
+                            % (p.display_name, p.display_version, installed_max(p), target))
+                else:
+                    risk = "sinon il reste en %s dans le clone" % p.display_version
+                if not ask_yes_no("Plugin %s : prendre la %s %s ? (%s)" % (
+                        plugin_name(p), p.new["version_type"], p.new["version_number"], risk), True):
                     p.status, p.new, p.replacement = "kept", None, None
     unknown = [p for p in px.plugins if p.status == "unknown"]
     if unknown:
@@ -1687,7 +1724,8 @@ def confirm_proxy_plugins(px, target, allow_unstable=False):
                 p.status = "remove"
 
 
-CLONE_SUFFIX_RE = re.compile(r"(?:\s*-\s*MC\s+\d+(?:\.\d+){1,2}|\s*\((?:Copy|Copie)(?:\s+\d+)?\))+\s*$", re.I)
+CLONE_SUFFIX_RE = re.compile(r"(?:\s*-\s*MC\s+\d+(?:\.\d+){1,2}|\s*\((?:Copy|Copie)(?:\s+\d+)?\)|\s*#\d+)+\s*$",
+                             re.I)
 CLONE_DIR_SUFFIX_RE = re.compile(r"(?:_\d+(?:\.\d+){1,2})+$")
 
 
@@ -1707,10 +1745,22 @@ def clone_dir(path, target):
     return os.path.join(head, "%s_%s" % (base, target))
 
 
+def unique_name(crafty, name, ignore_id=None):
+    """Ajoute « #2 », « #3 »… si un autre serveur Crafty porte déjà ce nom."""
+    try:
+        names = {s.get("server_name") for s in crafty.servers() if s.get("server_id") != ignore_id}
+    except Exception:
+        return name
+    candidate, n = name, 2
+    while candidate in names:
+        candidate, n = "%s #%d" % (name, n), n + 1
+    return candidate
+
+
 def proxy_clone_name(px, crafty, target):
     """Nom que portera le clone du proxy (serveur Crafty, ou dossier en mode local)."""
     if crafty and px.crafty_id:
-        return clone_name(px.name, target)
+        return unique_name(crafty, clone_name(px.name, target))
     return os.path.basename(clone_dir(px.dir, target))
 
 
@@ -1760,6 +1810,7 @@ def clone_and_update_proxy(px, crafty, mappings, target, stamp, dry_run=False):
             return log, None
         info = crafty.server(new_id)
         new_dir = map_path(info["path"], mappings)
+        new_name = unique_name(crafty, clone_name(px.name, target), ignore_id=new_id)
         try:
             crafty.patch(new_id, {"server_name": new_name})
         except Exception as e:
@@ -2483,11 +2534,11 @@ def main(argv=None):
     plugin_updates = [p for p in proxy.plugins if p.status in ("update", "replace", "unknown")] if proxy else []
     if proxy and (proxy.update_available or plugin_updates):
         say()
-        clone_name = proxy_clone_name(proxy, crafty, target)
+        proxy_new_name = proxy_clone_name(proxy, crafty, target)
         say("Le proxy %s va être cloné sous le nom « %s ». Seul ce clone sera mis à jour (Velocity, "
-            "plugins) ; %s reste intact." % (proxy.name, clone_name, proxy.name))
-        if ask_yes_no("Créer le clone « %s » et le mettre à jour, AVANT la migration du serveur ?" % clone_name,
-                      proxy_status in ("maj", "maj_instable")):
+            "plugins) ; %s reste intact." % (proxy.name, proxy_new_name, proxy.name))
+        if ask_yes_no("Créer le clone « %s » et le mettre à jour, AVANT la migration du serveur ?" % proxy_new_name,
+                      proxy_status in PROXY_UPDATE_NEEDED):
             if proxy.update_available and not choose_proxy_build(proxy, target):
                 proxy.latest = None
             confirm_proxy_plugins(proxy, target, args.allow_unstable)
@@ -2498,7 +2549,7 @@ def main(argv=None):
                 say("  %-9s %s" % ("[" + lvl + "]", txt))
         else:
             log.append(("manuel", "Proxy %s non mis à jour." % proxy.name))
-            if proxy_status in ("maj", "maj_instable"):
+            if proxy_status in PROXY_UPDATE_NEEDED:
                 warn("Sans mise à jour du proxy, les joueurs en %s ne pourront pas se connecter." % target)
 
     # ------------------------------------------------------------ clone / copie
@@ -2528,7 +2579,7 @@ def main(argv=None):
                 die("Échec du clonage : %s" % e)
             new_info = crafty.server(new_id)
             new_dir = map_path(new_info["path"], mappings)
-            new_name = clone_name(server_info.get("server_name"), target)
+            new_name = unique_name(crafty, clone_name(server_info.get("server_name"), target), ignore_id=new_id)
             try:
                 crafty.patch(new_id, {"server_name": new_name})
             except Exception as e:
