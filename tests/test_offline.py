@@ -858,6 +858,35 @@ class OfflineTest(unittest.TestCase):
         p = mm.load_proxy("proxy", px)
         self.assertEqual((p.jar, p.version, p.build), ("velocity-3.4.0-SNAPSHOT.jar", "4.0.0", None))
 
+    def test_proxy_left_alone_when_already_ok(self):
+        """Proxy déjà migré (Velocity et plugins OK pour la version visée) : pas de question."""
+        px = self.make_updated_proxy()                       # Velocity 4.0.0 b5 : accepte 1.21.3
+        os.remove(os.path.join(px, "velocity-3.4.0-SNAPSHOT-400.jar"))
+        self.apis.jars["viaversion"] = read(os.path.join(px, "plugins", "ViaVersion-5.0.0.jar"))
+        real = self.apis.__call__
+        via_sha1 = self.apis.h["viaversion"]
+
+        def via_ok(url, *a, **kw):                           # ViaVersion installé déclare déjà 1.21.3
+            res = real(url, *a, **kw)
+            if url.endswith("/version_files") and via_sha1 in res:
+                res[via_sha1]["game_versions"] = ["1.21.1", "1.21.3"]
+            return res
+        self.apis = mock.Mock(side_effect=via_ok, download=self.apis.download)
+        asked = []
+        code, out = self.run_main("--target", "1.21.3", "--proxy-dir", px,
+                                  answers=lambda q, d=True: asked.append(q) or True)
+        self.assertEqual(code, 0, out)
+        self.assertIn("[OK] Le proxy proxy convient déjà à 1.21.3 : il n'est pas modifié", out)
+        self.assertFalse(any(q.startswith("Créer le clone") for q in asked), asked)
+        self.assertFalse(os.path.exists(px + "_1.21.3"))
+        # Forcé avec --update-proxy : la question revient
+        asked.clear()
+        code, out = self.run_main("--target", "1.21.3", "--proxy-dir", px, "--dry-run", "--update-proxy",
+                                  "--dest-dir", os.path.join(self.tmp, "autre"),
+                                  answers=lambda q, d=True: asked.append(q) or
+                                  (False if q.startswith("Créer le clone") else True))
+        self.assertTrue(any(q.startswith("Créer le clone") for q in asked), asked)
+
     def test_launch_jar_name(self):
         self.assertEqual(mm.launch_jar_name("java -Xms1024M -Xmx2048M -jar fabric-server-launch.jar nogui"),
                          "fabric-server-launch.jar")

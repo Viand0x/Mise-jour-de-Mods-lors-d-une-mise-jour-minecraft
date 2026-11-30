@@ -37,7 +37,8 @@
    elle est choisie quand même, le script avertit que le serveur risque d'être inaccessible et
    propose la version la plus haute compatible. Seuls les plugins absents de Modrinth restent
    « non vérifiables ». Les plugins du proxy (ViaVersion…) sont vérifiés sur Modrinth.
-   Le script propose ensuite de **cloner** le proxy **avant** la migration du serveur : Crafty exige
+   Si le proxy (Velocity et plugins) convient déjà à la version visée, il n'est pas touché et aucune
+   question n'est posée. Sinon, le script propose de **cloner** le proxy **avant** la migration du serveur : Crafty exige
    qu'il soit arrêté le temps de la copie, il est redémarré tel quel juste après. Seul le clone
    (renommé `<proxy> - MC <version>`) reçoit le nouveau Velocity et les plugins à jour, avec sa
    jar installé sous le nom que lance Crafty (comme pour le serveur). Le proxy d'origine reste intact : la bascule
@@ -119,6 +120,7 @@ Options utiles :
 | `--no-server-jar` | Ne pas toucher au jar serveur |
 | `--proxy-dir DOSSIER` | Dossier d'un proxy Velocity hors Crafty (répétable) |
 | `--no-proxy` | Ne pas vérifier le proxy |
+| `--update-proxy` | Proposer de cloner/mettre à jour le proxy même s'il convient déjà à la version visée |
 | `--stale-months N` | Mois sans mise à jour au-delà desquels un mod/plugin est jugé ancien (défaut 6) |
 | `--dry-run` | Tout simuler, ni clone ni téléchargement |
 | `--snapshots` | Proposer aussi les snapshots |

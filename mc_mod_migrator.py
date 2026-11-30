@@ -2483,6 +2483,8 @@ def parse_args(argv=None):
     opt.add_argument("--proxy-dir", action="append", default=[], metavar="DOSSIER",
                      help="Dossier d'un proxy Velocity (sinon cherché parmi les serveurs Crafty).")
     opt.add_argument("--no-proxy", action="store_true", help="Ne pas vérifier le proxy.")
+    opt.add_argument("--update-proxy", action="store_true",
+                     help="Proposer de cloner/mettre à jour le proxy même s'il convient déjà.")
     opt.add_argument("--stale-months", type=int, default=6,
                      help="Mois sans mise à jour au-delà desquels un mod/plugin est jugé ancien (défaut 6).")
     opt.add_argument("--no-server-jar", action="store_true",
@@ -2781,8 +2783,15 @@ def main(argv=None):
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     log = []
     proxy_clone = None
-    plugin_updates = [p for p in proxy.plugins if p.status in ("update", "replace", "unknown")] if proxy else []
-    if proxy and (proxy.update_available or plugin_updates):
+    plugin_updates = [p for p in proxy.plugins if p.status in ("update", "replace")] if proxy else []
+    # On ne propose de toucher au proxy que si c'est nécessaire pour la version visée
+    # (ou si l'utilisateur le demande avec --update-proxy).
+    proxy_needed = bool(proxy) and (proxy_status in PROXY_UPDATE_NEEDED or bool(plugin_updates))
+    if proxy and not proxy_needed and not args.update_proxy:
+        say()
+        say("[OK] Le proxy %s convient déjà à %s : il n'est pas modifié "
+            "(--update-proxy pour le mettre à jour quand même)." % (proxy.name, target))
+    elif proxy and (proxy.update_available or plugin_updates or args.update_proxy):
         say()
         proxy_new_name = proxy_clone_name(proxy, crafty, target)
         say("Le proxy %s va être cloné sous le nom « %s ». Seul ce clone sera mis à jour (Velocity, "
