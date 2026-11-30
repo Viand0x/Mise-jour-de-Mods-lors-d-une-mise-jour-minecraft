@@ -273,6 +273,7 @@ class Mod(object):
         self.web_url = None            # page CurseForge du projet
         # Résultat pour la version cible
         self.status = None             # "update" | "same" | "incompatible" | "unknown"
+        self.declined = False          # bêta refusée par l'utilisateur
         self.new = None                # dict décrivant le fichier à télécharger
 
     def compute_cf_fingerprint(self):
@@ -511,13 +512,29 @@ def modrinth_projects(ids):
     return out
 
 
-def modrinth_updates(hashes, loaders, target):
-    out = {}
-    for chunk in _chunks(hashes, 200):
-        out.update(http_request(MODRINTH_API + "/version_files/update", "POST", {
-            "hashes": chunk, "algorithm": "sha1",
-            "loaders": loaders, "game_versions": [target]}) or {})
-    return out
+class ModrinthVersions(object):
+    """Toutes les versions de chaque projet Modrinth pour le loader du serveur (mis en cache).
+
+    Une requête par projet suffit ensuite pour sonder n'importe quelle version de Minecraft.
+    """
+
+    def __init__(self, loaders):
+        self.loaders = loaders
+        self.cache = {}
+
+    def all(self, project_id):
+        if project_id not in self.cache:
+            url = "%s/project/%s/version?loaders=%s&include_changelog=false" % (
+                MODRINTH_API, project_id, urllib.parse.quote(json.dumps(self.loaders)))
+            self.cache[project_id] = http_request(url) or []
+        return self.cache[project_id]
+
+    def for_target(self, project_id, target):
+        """Renvoie (dernière version stable, dernière version tous types) pour `target`."""
+        vs = [v for v in self.all(project_id) if target in (v.get("game_versions") or [])]
+        vs.sort(key=lambda v: -_ts(v.get("date_published")))
+        stable = next((v for v in vs if v.get("version_type") == "release"), None)
+        return stable, (vs[0] if vs else None)
 
 
 def _modrinth_file(version):
@@ -535,19 +552,6 @@ def _modrinth_file(version):
         "hashes": {k: v for k, v in (f.get("hashes") or {}).items() if k in ("sha1", "sha512")},
         "dependencies": version.get("dependencies") or [],
     }
-
-
-def modrinth_latest_for(project_id, loaders, target):
-    url = "%s/project/%s/version?loaders=%s&game_versions=%s" % (
-        MODRINTH_API, project_id,
-        urllib.parse.quote(json.dumps(loaders)),
-        urllib.parse.quote(json.dumps([target])))
-    versions = http_request(url) or []
-    # Préférence aux versions "release", puis beta, puis alpha
-    rank = {"release": 0, "beta": 1, "alpha": 2}
-    versions.sort(key=lambda v: (rank.get(v.get("version_type"), 3),
-                                 -_ts(v.get("date_published"))))
-    return versions[0] if versions else None
 
 
 def _ts(iso):
@@ -623,6 +627,7 @@ def curseforge_latest_for(mod_id, loader, target, key, web_url=None):
         "source": "curseforge",
         "project_id": mod_id,
         "version_number": f.get("displayName"),
+        "version_type": {1: "release", 2: "beta", 3: "alpha"}.get(f.get("releaseType"), "release"),
         "filename": f.get("fileName"),
         "url": f.get("downloadUrl"),   # None si l'auteur interdit la distribution via l'API
         "hashes": hashes,
@@ -635,65 +640,62 @@ def curseforge_latest_for(mod_id, loader, target, key, web_url=None):
 #  Analyse de compatibilité
 # --------------------------------------------------------------------------- #
 
-def survey_versions(mods, loader, candidates):
-    """Pour chaque version candidate, nombre de mods Modrinth ayant une version compatible."""
+def survey_versions(mods, mrv, candidates):
+    """Pour chaque version candidate : {version: (nb stables, nb bêta/alpha seulement)}."""
     mr = [m for m in mods if m.source == "modrinth"]
-    result = {}
-    for v in candidates:
+    result = {v: [0, 0] for v in candidates}
+    for m in mr:
         try:
-            ups = modrinth_updates([m.sha1 for m in mr], MODRINTH_LOADERS[loader], v)
-            result[v] = len([m for m in mr if m.sha1 in ups])
+            for v in candidates:
+                stable, latest = mrv.for_target(m.project_id, v)
+                if stable:
+                    result[v][0] += 1
+                elif latest:
+                    result[v][1] += 1
         except Exception as e:
-            warn("Sondage %s impossible : %s" % (v, e))
-            result[v] = None
-    return result, len(mr)
+            warn("Versions de %s indisponibles : %s" % (m.display_name, e))
+    return {v: tuple(c) for v, c in result.items()}, len(mr)
 
 
-def analyse_target(mods, loader, target, cf_key=None, allow_unstable=False):
-    loaders = MODRINTH_LOADERS[loader]
-    mr = [m for m in mods if m.source == "modrinth"]
-    ups = modrinth_updates([m.sha1 for m in mr], loaders, target) if mr else {}
+def is_unstable(new):
+    return bool(new) and new.get("version_type", "release") != "release"
+
+
+def analyse_target(mods, loader, target, mrv, cf_key=None, allow_unstable=False):
+    """Choisit pour chaque mod la version à installer.
+
+    Par défaut : la dernière version stable ; à défaut, la dernière bêta/alpha (signalée,
+    l'utilisateur décidera ensuite). Avec allow_unstable : la plus récente, quel que soit son type.
+    """
     for m in mods:
         m.status, m.new = None, None
         if m.source == "modrinth":
-            v = ups.get(m.sha1)
-            if not v:
-                m.status = "incompatible"
-                continue
-            if v.get("version_type", "release") != "release" and not allow_unstable:
-                # L'API "update" renvoie la plus récente, même bêta/alpha : on cherche une stable.
-                try:
-                    stable = modrinth_latest_for(m.project_id, loaders, target)
-                except Exception as e:
-                    warn("%s : recherche d'une version stable impossible (%s)" % (m.display_name, e))
-                    stable = None
-                if stable and stable.get("version_type") == "release":
-                    v = stable
-            m.new = _modrinth_file(v)
-            if m.new and m.new["hashes"].get("sha1") == m.sha1:
-                m.status = "same"
-            elif m.new:
-                m.status = "update"
-            else:
-                m.status = "incompatible"
+            try:
+                stable, latest = mrv.for_target(m.project_id, target)
+            except Exception as e:
+                warn("%s : versions indisponibles (%s)" % (m.display_name, e))
+                stable, latest = None, None
+            v = latest if allow_unstable else (stable or latest)
+            m.new = _modrinth_file(v) if v else None
         elif m.source == "curseforge":
             try:
                 m.new = curseforge_latest_for(m.project_id, loader, target, cf_key, m.web_url)
             except Exception as e:
                 warn("CurseForge %s : %s" % (m.display_name, e))
                 m.new = None
-            if not m.new:
-                m.status = "incompatible"
-            elif m.new["hashes"].get("sha1") and m.new["hashes"]["sha1"] == m.sha1:
-                m.status = "same"
-            else:
-                m.status = "update"
         else:
             m.status = "unknown"
-    return resolve_dependencies(mods, loaders, target)
+            continue
+        if not m.new:
+            m.status = "incompatible"
+        elif m.new["hashes"].get("sha1") and m.new["hashes"]["sha1"] == m.sha1:
+            m.status = "same"
+        else:
+            m.status = "update"
+    return resolve_dependencies(mods, mrv, target)
 
 
-def resolve_dependencies(mods, loaders, target):
+def resolve_dependencies(mods, mrv, target):
     """Dépendances obligatoires (Modrinth) absentes du dossier mods : à ajouter."""
     known = {m.project_id for m in mods if m.source == "modrinth"}
     extra = []
@@ -708,7 +710,8 @@ def resolve_dependencies(mods, loaders, target):
                     continue
                 seen.add(pid)
                 try:
-                    v = modrinth_latest_for(pid, loaders, target)
+                    stable, latest = mrv.for_target(pid, target)
+                    v = stable or latest
                 except Exception as e:
                     warn("Dépendance %s : %s" % (pid, e))
                     v = None
@@ -723,6 +726,21 @@ def resolve_dependencies(mods, loaders, target):
         for e in extra:
             e["name"] = (projects.get(e["project_id"]) or {}).get("title", e["project_id"])
     return extra
+
+
+def confirm_unstable(mods, target):
+    """Demande, mod par mod, s'il faut prendre une bêta/alpha faute de version stable."""
+    unstable = [m for m in mods if m.status == "update" and is_unstable(m.new)]
+    if not unstable:
+        return
+    say()
+    say("%d mod(s) n'existent qu'en bêta/alpha pour %s. Si tu refuses la bêta, le mod sera "
+        "retiré du clone (mis de côté, pas supprimé)." % (len(unstable), target))
+    for m in unstable:
+        if not ask_yes_no("  %s : prendre la %s %s ?" % (
+                m.display_name, m.new["version_type"], m.new["version_number"]), True):
+            m.status, m.new = "incompatible", None
+            m.declined = True
 
 
 STATUS_LABEL = {
@@ -742,7 +760,7 @@ def print_plan(mods, extra, target):
             if m.new and m.new["source"] == "curseforge" and not m.new.get("url"):
                 newv += " *manuel*"
         elif m.status == "incompatible":
-            newv = "aucune version"
+            newv = "bêta refusée" if m.declined else "aucune version"
         else:
             newv = "non identifié"
         src = {"modrinth": "Modrinth", "curseforge": "CurseForge"}.get(m.source, "-")
@@ -750,18 +768,21 @@ def print_plan(mods, extra, target):
                                            short(m.display_version, 20), short(newv, 20), src))
         if m.server_side == "unsupported":
             say("       ^ mod marqué CLIENT UNIQUEMENT sur Modrinth : inutile côté serveur ?")
-        if m.status == "update" and m.new.get("version_type", "release") != "release":
-            say("       ^ version %s : pas de version stable pour %s" % (m.new["version_type"].upper(), target))
+        if m.status == "update" and is_unstable(m.new):
+            say("       ^ n'existe qu'en %s pour %s (pas de version stable)" % (m.new["version_type"].upper(), target))
     for e in extra:
         newv = e["new"]["version_number"] if e["new"] else "aucune version"
         say("%-6s %-32s %-20s %-20s %s" % ("[DEP]" if e["new"] else "[ X ]",
                                            short(e["name"], 32), "(absent)", short(newv, 20),
                                            "Modrinth (dépendance requise)"))
+        if is_unstable(e["new"]):
+            say("       ^ n'existe qu'en %s pour %s (pas de version stable)" % (e["new"]["version_type"].upper(), target))
     c = Counter(m.status for m in mods)
+    n_unstable = len([m for m in mods if m.status == "update" and is_unstable(m.new)])
     say("-" * 92)
-    say("Bilan : %d à mettre à jour, %d déjà compatibles, %d sans version pour %s, "
-        "%d non identifiés, %d dépendance(s) à ajouter."
-        % (c["update"], c["same"], c["incompatible"], target, c["unknown"],
+    say("Bilan : %d à mettre à jour (dont %d en bêta/alpha), %d déjà compatibles, "
+        "%d sans version pour %s, %d non identifiés, %d dépendance(s) à ajouter."
+        % (c["update"], n_unstable, c["same"], c["incompatible"], target, c["unknown"],
            len([e for e in extra if e["new"]])))
 
 
@@ -1066,12 +1087,13 @@ def parse_args(argv=None):
     opt.add_argument("--current", help="Forcer la version Minecraft actuelle.")
     opt.add_argument("--loader", choices=KNOWN_LOADERS, help="Forcer le loader.")
     opt.add_argument("--snapshots", action="store_true", help="Proposer aussi les snapshots.")
-    opt.add_argument("--survey", type=int, default=8,
-                     help="Nombre de versions à sonder pour la compatibilité (défaut 8, 0 = non).")
+    opt.add_argument("--survey", type=int, default=20,
+                     help="Nombre de versions à sonder pour la compatibilité (défaut 20, 0 = non).")
     opt.add_argument("--curseforge-key", default=os.environ.get("CURSEFORGE_API_KEY"),
                      help="Clé API CurseForge (ou CURSEFORGE_API_KEY) pour les mods absents de Modrinth.")
     opt.add_argument("--allow-unstable", action="store_true",
-                     help="Prendre la version la plus récente même si c'est une bêta/alpha.")
+                     help="Prendre la version la plus récente de chaque mod, même si c'est une bêta/alpha "
+                          "et qu'une stable existe (sans poser de question).")
     opt.add_argument("--keep-incompatible", action="store_true",
                      help="Laisser dans mods/ les mods incompatibles ou non identifiés.")
     opt.add_argument("--no-server-jar", action="store_true",
@@ -1223,6 +1245,7 @@ def main(argv=None):
 
     # ------------------------------------------------------------ version cible
     title("3. Version Minecraft visée")
+    mrv = ModrinthVersions(MODRINTH_LOADERS[loader])
     try:
         versions = fetch_mc_versions(args.snapshots)
     except Exception as e:
@@ -1241,17 +1264,23 @@ def main(argv=None):
         shown = newer[:20]
         scores, total = ({}, 0)
         if args.survey:
-            say("Sondage de compatibilité sur Modrinth (%d versions)…" % min(args.survey, len(shown)))
-            scores, total = survey_versions(mods, loader, shown[: args.survey])
+            say("Récupération des versions des mods sur Modrinth…")
+            scores, total = survey_versions(mods, mrv, shown[: args.survey])
         labels = []
         for v in shown:
             s = scores.get(v)
-            labels.append("%-10s %s" % (v, "" if s is None else "%d/%d mods Modrinth compatibles" % (s, total)))
-        say("Versions plus récentes que %s :" % current)
-        known = [s for s in scores.values() if s is not None]
+            if s is None:
+                labels.append(v)
+            else:
+                labels.append("%-10s %2d stables, %2d bêta/alpha seulement, %2d absents  (sur %d)"
+                              % (v, s[0], s[1], total - s[0] - s[1], total))
+        say("Versions plus récentes que %s (mods identifiés sur Modrinth) :" % current)
         default = 0
-        if known:  # la plus récente parmi les mieux supportées
-            default = next(i for i, v in enumerate(shown) if scores.get(v) == max(known))
+        if scores:
+            # La plus récente parmi celles qui couvrent le plus de mods, en privilégiant les stables
+            best = max((s[0] + s[1], s[0]) for s in scores.values())
+            default = next(i for i, v in enumerate(shown)
+                           if v in scores and (scores[v][0] + scores[v][1], scores[v][0]) == best)
         target = shown[choose("Version visée", labels, default)]
     elif target not in ids:
         warn("'%s' n'est pas dans la liste officielle, on continue quand même." % target)
@@ -1259,13 +1288,15 @@ def main(argv=None):
 
     # ----------------------------------------------------------------- analyse
     title("4. Compatibilité des mods avec %s" % target)
-    extra = analyse_target(mods, loader, target, args.curseforge_key, args.allow_unstable)
+    extra = analyse_target(mods, loader, target, mrv, args.curseforge_key, args.allow_unstable)
     print_plan(mods, extra, target)
-    blocking = [m for m in mods if m.status in ("incompatible", "unknown")]
 
     if args.analyse_only:
         say("\nAnalyse terminée (--analyse-only), aucune modification.")
         return 0
+    if not args.allow_unstable:
+        confirm_unstable(mods, target)
+    blocking = [m for m in mods if m.status in ("incompatible", "unknown")]
     if blocking:
         warn("%d mod(s) n'ont pas de version vérifiée pour %s. Ils seront %s." % (
             len(blocking), target,

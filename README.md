@@ -8,11 +8,14 @@
 2. **Version actuelle et loader** : détection automatique (logs, jars, `libraries/`, métadonnées des mods),
    confirmée par l'utilisateur.
 3. **Version visée** : liste des versions plus récentes (manifeste officiel Mojang), avec pour chacune
-   le nombre de mods qui ont déjà une version compatible. La version proposée par défaut est
-   la plus récente parmi les mieux supportées.
+   le nombre de mods disponibles en version stable, ceux disponibles seulement en bêta/alpha,
+   et ceux absents. La version proposée par défaut est la plus récente parmi celles qui couvrent
+   le plus de mods, en privilégiant les versions stables.
 4. **Analyse des mods** : chaque `.jar` de `mods/` est identifié par son empreinte SHA-1 sur Modrinth
    (et par empreinte sur CurseForge si une clé API est fournie). Pour chacun, le script cherche
    une version compatible avec la version visée et le loader, et repère les dépendances requises manquantes.
+   La version stable est toujours préférée ; pour un mod qui n'existe qu'en bêta/alpha, le script
+   demande s'il faut la prendre ou retirer le mod du clone.
 5. **Clonage** : clone le serveur dans Crafty (action `clone_server`, le clone est renommé
    `<nom> - MC <version>`) ou copie le dossier en mode local.
 6. **Mise à jour du clone** : télécharge les nouvelles versions (empreintes vérifiées), met de côté
@@ -63,7 +66,7 @@ Options utiles :
 | `--current 1.21.1` | Forcer la version actuelle |
 | `--loader fabric` | Forcer le loader |
 | `--curseforge-key KEY` | Identifier aussi les mods absents de Modrinth (ou `CURSEFORGE_API_KEY`) |
-| `--allow-unstable` | Accepter les versions bêta/alpha des mods (par défaut : version stable si elle existe) |
+| `--allow-unstable` | Prendre la version la plus récente de chaque mod, même bêta/alpha, sans poser de question |
 | `--keep-incompatible` | Laisser les mods non compatibles dans `mods/` |
 | `--no-server-jar` | Ne pas toucher au jar serveur |
 | `--dry-run` | Tout simuler, ni clone ni téléchargement |

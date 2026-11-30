@@ -17,6 +17,8 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import mc_mod_migrator as mm  # noqa: E402
 
+SODIUM, LITHIUM, OLDMOD, FABRIC_API = "AANobbMI", "gvQqBUqZ", "OLDMOD01", "P7dR8mSH"
+
 
 def make_jar(path, fabric_meta=None, extra=None):
     with zipfile.ZipFile(path, "w") as z:
@@ -26,32 +28,53 @@ def make_jar(path, fabric_meta=None, extra=None):
             z.writestr(name, content)
 
 
-def sha1_of(path):
+def read(path):
     with open(path, "rb") as f:
-        return hashlib.sha1(f.read()).hexdigest()
+        return f.read()
 
 
 class FakeApis(object):
-    """Simule Modrinth, Mojang et Fabric Meta."""
+    """Simule Modrinth, Mojang et Fabric Meta.
 
-    def __init__(self, hashes):
-        # hashes : nom logique -> sha1 du jar installé
-        self.h = hashes
-        self.new_content = {}  # url -> bytes
-        self.beta = False
+    Versions disponibles (Minecraft 1.21.1 installé) :
+      - Sodium : stable 0.6.5 pour 1.21.3 et 1.21.4, + bêta 0.7.0 plus récente pour 1.21.4
+      - Lithium : le jar installé couvre déjà 1.21.3 et 1.21.4
+      - Old Mod : stable pour 1.21.3, seulement une bêta pour 1.21.4 (modeur « lent »)
+      - mystery.jar : inconnu
+      - Fabric API : dépendance requise de Sodium, absente du dossier mods
+    """
 
-    def file(self, pid, ver, content):
+    def __init__(self, jars):
+        self.jars = jars                      # nom -> contenu du jar installé
+        self.h = {k: hashlib.sha1(v).hexdigest() for k, v in jars.items()}
+        self.new_content = {}                 # url -> bytes
+
+    def version(self, pid, ver, content, games, vtype="release", date="2026-01-01", deps=()):
         url = "https://cdn.example/%s-%s.jar" % (pid, ver)
         self.new_content[url] = content
-        return {"filename": "%s-%s.jar" % (pid, ver), "url": url, "primary": True,
-                "hashes": {"sha1": hashlib.sha1(content).hexdigest()}}
-
-    def version(self, pid, ver, content, deps=(), vtype="release"):
-        return {"project_id": pid, "version_number": ver, "game_versions": ["1.21.1"],
+        return {"project_id": pid, "version_number": ver, "game_versions": games,
                 "loaders": ["fabric"], "version_type": vtype,
-                "date_published": "2026-01-01T00:00:00Z",
-                "files": [self.file(pid, ver, content)],
+                "date_published": date + "T00:00:00Z",
+                "files": [{"filename": "%s-%s.jar" % (pid, ver), "url": url, "primary": True,
+                           "hashes": {"sha1": hashlib.sha1(content).hexdigest()}}],
                 "dependencies": [{"project_id": d, "dependency_type": "required"} for d in deps]}
+
+    def project_versions(self, pid):
+        if pid == SODIUM:
+            return [self.version(SODIUM, "0.7.0-beta", b"sodium-beta", ["1.21.4"], "beta",
+                                 "2026-03-01", deps=[FABRIC_API]),
+                    self.version(SODIUM, "0.6.5", b"sodium-new", ["1.21.3", "1.21.4"],
+                                 date="2026-02-01", deps=[FABRIC_API]),
+                    self.version(SODIUM, "1.0", self.jars["sodium"], ["1.21.1"], date="2025-01-01")]
+        if pid == LITHIUM:
+            return [self.version(LITHIUM, "1.0", self.jars["lithium"], ["1.21.1", "1.21.3", "1.21.4"])]
+        if pid == OLDMOD:
+            return [self.version(OLDMOD, "3.0-beta", b"old-beta", ["1.21.4"], "beta", "2026-03-01"),
+                    self.version(OLDMOD, "2.0", b"old-new", ["1.21.3"], date="2026-02-01"),
+                    self.version(OLDMOD, "1.0", self.jars["oldmod"], ["1.21.1"], date="2025-01-01")]
+        if pid == FABRIC_API:
+            return [self.version(FABRIC_API, "0.110.0", b"fabric-api", ["1.21.3", "1.21.4"])]
+        raise AssertionError("projet inattendu %s" % pid)
 
     def __call__(self, url, method="GET", payload=None, **kw):
         if url == mm.MOJANG_MANIFEST:
@@ -62,48 +85,28 @@ class FakeApis(object):
                 {"id": "1.21.1", "type": "release", "releaseTime": "2024-08-08"},
             ]}
         if url.endswith("/version_files"):
-            out = {}
-            for name, pid in (("sodium", "AANobbMI"), ("lithium", "gvQqBUqZ"), ("oldmod", "OLDMOD01")):
-                out[self.h[name]] = {"project_id": pid, "version_number": "1.0",
-                                     "game_versions": ["1.21", "1.21.1"]}
-            return out
+            return {self.h["sodium"]: {"project_id": SODIUM, "version_number": "1.0",
+                                       "game_versions": ["1.21", "1.21.1"]},
+                    self.h["lithium"]: {"project_id": LITHIUM, "version_number": "1.0",
+                                        "game_versions": ["1.21.1", "1.21.3", "1.21.4"]},
+                    self.h["oldmod"]: {"project_id": OLDMOD, "version_number": "1.0",
+                                       "game_versions": ["1.21", "1.21.1"]}}
         if "/projects?ids=" in url:
-            return [{"id": "AANobbMI", "title": "Sodium", "server_side": "unsupported"},
-                    {"id": "gvQqBUqZ", "title": "Lithium", "server_side": "optional"},
-                    {"id": "OLDMOD01", "title": "Old Mod", "server_side": "required"},
-                    {"id": "P7dR8mSH", "title": "Fabric API", "server_side": "required"}]
-        if url.endswith("/version_files/update"):
-            target = payload["game_versions"][0]
-            out = {}
-            if target in ("1.21.4", "1.21.3"):
-                out[self.h["sodium"]] = self.version("AANobbMI", "0.6.5", b"sodium-new",
-                                                     deps=["P7dR8mSH"])
-                with open(self.lithium_path, "rb") as f:
-                    lith = f.read()
-                v = self.version("gvQqBUqZ", "1.0", lith)
-                out[self.h["lithium"]] = v  # même fichier => déjà compatible
-            if target == "1.21.3":
-                out[self.h["oldmod"]] = self.version("OLDMOD01", "2.0", b"old-new")
-            if target == "1.21.4" and self.beta:
-                # L'API "update" renvoie une bêta alors qu'une stable existe
-                out[self.h["sodium"]] = self.version("AANobbMI", "0.7.0-beta", b"sodium-beta",
-                                                     deps=["P7dR8mSH"], vtype="beta")
-            return out
-        if "/project/AANobbMI/version" in url:
-            return [self.version("AANobbMI", "0.7.0-beta", b"sodium-beta", vtype="beta"),
-                    self.version("AANobbMI", "0.6.5", b"sodium-new", deps=["P7dR8mSH"])]
-        if "/project/P7dR8mSH/version" in url:
-            return [self.version("P7dR8mSH", "0.110.0", b"fabric-api")]
-        if url.endswith("/versions/loader/1.21.4"):
+            return [{"id": SODIUM, "title": "Sodium", "server_side": "unsupported"},
+                    {"id": LITHIUM, "title": "Lithium", "server_side": "optional"},
+                    {"id": OLDMOD, "title": "Old Mod", "server_side": "required"},
+                    {"id": FABRIC_API, "title": "Fabric API", "server_side": "required"}]
+        if "/project/" in url and "/version?" in url:
+            return self.project_versions(url.split("/project/")[1].split("/")[0])
+        if "/versions/loader/1.21." in url:
             return [{"loader": {"version": "0.16.9", "stable": True}}]
         if url.endswith("/versions/installer"):
             return [{"version": "1.0.1", "stable": True}]
         raise AssertionError("URL inattendue : %s" % url)
 
     def download(self, url, dest, expected=None, headers=None):
-        content = self.new_content.get(url, b"fabric-launcher")
         with open(dest, "wb") as f:
-            f.write(content)
+            f.write(self.new_content.get(url, b"fabric-launcher"))
 
 
 class OfflineTest(unittest.TestCase):
@@ -119,24 +122,36 @@ class OfflineTest(unittest.TestCase):
             f.write("serverJar=server.jar\n")
         make_jar(os.path.join(self.srv, "server.jar"), extra={"version.json": '{"id": "1.21.1"}'})
         make_jar(os.path.join(self.srv, "fabric-server-mc.1.21.1-loader.0.16.0-launcher.1.0.1.jar"))
-        paths = {}
+        jars = {}
         for name in ("sodium", "lithium", "oldmod", "mystery"):
-            paths[name] = os.path.join(mods, name + ".jar")
-            make_jar(paths[name], {"id": name, "name": name.title(), "version": "1.0",
-                                   "depends": {"minecraft": "~1.21.1"}})
-        self.apis = FakeApis({k: sha1_of(p) for k, p in paths.items()})
-        self.apis.lithium_path = paths["lithium"]
+            p = os.path.join(mods, name + ".jar")
+            make_jar(p, {"id": name, "name": name.title(), "version": "1.0",
+                         "depends": {"minecraft": "~1.21.1"}})
+            jars[name] = read(p)
+        self.apis = FakeApis(jars)
 
     def tearDown(self):
         shutil.rmtree(self.tmp)
 
-    def run_main(self, *extra):
+    def run_main(self, *extra, answers=None):
+        """answers : fonction (question, défaut) -> bool pour les questions oui/non."""
         out = io.StringIO()
-        with mock.patch.object(mm, "http_request", self.apis), \
-                mock.patch.object(mm, "download_file", self.apis.download), \
-                redirect_stdout(out):
-            code = mm.main(["--server-dir", self.srv, "-y"] + list(extra))
+        patches = [mock.patch.object(mm, "http_request", self.apis),
+                   mock.patch.object(mm, "download_file", self.apis.download)]
+        if answers:
+            patches.append(mock.patch.object(mm, "ask_yes_no", answers))
+        for p in patches:
+            p.start()
+        try:
+            with redirect_stdout(out):
+                code = mm.main(["--server-dir", self.srv, "-y"] + list(extra))
+        finally:
+            for p in patches:
+                p.stop()
         return code, out.getvalue()
+
+    def new_mods(self, target):
+        return sorted(os.listdir(os.path.join(self.srv + "_" + target, "mods")))
 
     def test_detection(self):
         mods = mm.scan_mods(os.path.join(self.srv, "mods"))
@@ -144,53 +159,73 @@ class OfflineTest(unittest.TestCase):
         self.assertEqual(mm.detect_mc_version(self.srv)[0], ("logs/latest.log", "1.21.1"))
         self.assertEqual(mods[0].meta["mc_dep"], "~1.21.1")
 
-    def test_analyse_only(self):
+    def test_survey_stable_vs_beta(self):
+        code, out = self.run_main("--analyse-only")
+        self.assertIn("1.21.4      2 stables,  1 bêta/alpha seulement,  0 absents  (sur 3)", out)
+        self.assertIn("1.21.3      3 stables,  0 bêta/alpha seulement,  0 absents  (sur 3)", out)
+        self.assertNotIn("24w46a", out)
+        # Même couverture (3/3) : on privilégie la version où tout est stable
+        self.assertIn("Migration envisagée : fabric 1.21.1 -> 1.21.3", out)
+
+    def test_analyse_prefers_stable(self):
         code, out = self.run_main("--target", "1.21.4", "--analyse-only")
         self.assertEqual(code, 0, out)
-        self.assertIn("1 à mettre à jour, 1 déjà compatibles, 1 sans version", out)
+        self.assertIn("0.6.5", out)              # Sodium : stable, pas la bêta plus récente
+        self.assertNotIn("0.7.0-beta", out)
+        self.assertIn("3.0-beta", out)           # Old Mod : seulement une bêta
+        self.assertIn("n'existe qu'en BETA pour 1.21.4", out)
+        self.assertIn("2 à mettre à jour (dont 1 en bêta/alpha), 1 déjà compatibles", out)
         self.assertIn("CLIENT UNIQUEMENT", out)
         self.assertIn("Fabric API", out)
         self.assertFalse(os.path.exists(self.srv + "_1.21.4"))
 
-    def test_survey_default_choice(self):
-        # Sans --target : sondage, la plus récente parmi les mieux supportées = 1.21.3 (3/3)
-        code, out = self.run_main("--analyse-only")
-        self.assertIn("3/3 mods Modrinth compatibles", out)
-        self.assertIn("Migration envisagée : fabric 1.21.1 -> 1.21.3", out)
-        self.assertNotIn("24w46a", out)
+    def test_allow_unstable(self):
+        code, out = self.run_main("--target", "1.21.4", "--analyse-only", "--allow-unstable")
+        self.assertIn("0.7.0-beta", out)
+
+    def test_beta_accepted(self):
+        questions = []
+
+        def answers(q, d=True):
+            questions.append(q)
+            return True
+        code, out = self.run_main("--target", "1.21.4", answers=answers)
+        self.assertEqual(code, 0, out)
+        self.assertTrue(any("Old Mod : prendre la beta 3.0-beta" in q for q in questions), questions)
+        self.assertEqual(self.new_mods("1.21.4"),
+                         ["AANobbMI-0.6.5.jar", "OLDMOD01-3.0-beta.jar", "P7dR8mSH-0.110.0.jar",
+                          "lithium.jar"])
+
+    def test_beta_declined(self):
+        def answers(q, d=True):
+            return "prendre la beta" not in q
+        code, out = self.run_main("--target", "1.21.4", answers=answers)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.new_mods("1.21.4"),
+                         ["AANobbMI-0.6.5.jar", "P7dR8mSH-0.110.0.jar", "lithium.jar"])
+        new = self.srv + "_1.21.4"
+        retired = [d for d in os.listdir(new) if d.startswith("mods_retires_1.21.1_")][0]
+        self.assertEqual(sorted(os.listdir(os.path.join(new, retired))),
+                         ["mystery.jar", "oldmod.jar", "server.jar", "sodium.jar"])
 
     def test_full_migration_local(self):
-        # --yes répond "non" à "Continuer malgré tout ?" (défaut prudent)
-        code, out = self.run_main("--target", "1.21.4")
+        # --yes répond "non" à "Continuer malgré tout ?" (mystery.jar non identifié)
+        code, out = self.run_main("--target", "1.21.3")
         self.assertIn("Abandon", out)
-        self.assertFalse(os.path.exists(self.srv + "_1.21.4"))
+        self.assertFalse(os.path.exists(self.srv + "_1.21.3"))
 
-        # On force la poursuite
-        with mock.patch.object(mm, "ask_yes_no", lambda q, d=True: True):
-            code, out = self.run_main("--target", "1.21.4")
+        code, out = self.run_main("--target", "1.21.3", answers=lambda q, d=True: True)
         self.assertEqual(code, 0, out)
-        new = self.srv + "_1.21.4"
-        mods = sorted(os.listdir(os.path.join(new, "mods")))
-        self.assertEqual(mods, ["AANobbMI-0.6.5.jar", "P7dR8mSH-0.110.0.jar", "lithium.jar"])
-        retired = [d for d in os.listdir(new) if d.startswith("mods_retires_1.21.1_")]
-        self.assertEqual(len(retired), 1)
-        self.assertEqual(sorted(os.listdir(os.path.join(new, retired[0]))),
-                         ["mystery.jar", "oldmod.jar", "server.jar", "sodium.jar"])
+        new = self.srv + "_1.21.3"
+        self.assertEqual(self.new_mods("1.21.3"),
+                         ["AANobbMI-0.6.5.jar", "OLDMOD01-2.0.jar", "P7dR8mSH-0.110.0.jar",
+                          "lithium.jar"])
         self.assertTrue(os.path.exists(os.path.join(
-            new, "fabric-server-mc.1.21.4-loader.0.16.9-launcher.1.0.1.jar")))
+            new, "fabric-server-mc.1.21.3-loader.0.16.9-launcher.1.0.1.jar")))
         self.assertTrue(any(f.startswith("rapport_migration_") for f in os.listdir(new)))
         # Le serveur d'origine est intact
         self.assertEqual(len(os.listdir(os.path.join(self.srv, "mods"))), 4)
         self.assertTrue(os.path.exists(os.path.join(self.srv, "server.jar")))
-
-    def test_prefers_stable(self):
-        self.apis.beta = True
-        code, out = self.run_main("--target", "1.21.4", "--analyse-only")
-        self.assertIn("0.6.5", out)
-        self.assertNotIn("BETA", out)
-        code, out = self.run_main("--target", "1.21.4", "--analyse-only", "--allow-unstable")
-        self.assertIn("0.7.0-beta", out)
-        self.assertIn("version BETA : pas de version stable", out)
 
     def test_map_path(self):
         self.assertEqual(mm.map_path("/crafty/servers/abc", [("/crafty/servers", "/opt/c/servers")]),
