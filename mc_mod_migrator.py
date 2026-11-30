@@ -1687,6 +1687,13 @@ def confirm_proxy_plugins(px, target, allow_unstable=False):
                 p.status = "remove"
 
 
+def proxy_clone_name(px, crafty, target):
+    """Nom que portera le clone du proxy (serveur Crafty, ou dossier en mode local)."""
+    if crafty and px.crafty_id:
+        return "%s - MC %s" % (px.name, target)
+    return os.path.basename(px.dir.rstrip("/\\") + "_" + target)
+
+
 def clone_and_update_proxy(px, crafty, mappings, target, stamp, dry_run=False):
     """Clone le proxy (Crafty, ou copie de dossier) puis met à jour Velocity et les plugins DU CLONE.
     Le proxy d'origine n'est pas modifié. Renvoie (journal, infos du clone ou None)."""
@@ -1695,7 +1702,7 @@ def clone_and_update_proxy(px, crafty, mappings, target, stamp, dry_run=False):
     removed = [p for p in px.plugins if p.status == "remove"]
     if not (px.latest or plugins or removed):
         return [("ok", "Proxy déjà à jour.")], None
-    new_name = "%s - MC %s" % (px.name, target)
+    new_name = proxy_clone_name(px, crafty, target)
 
     # 1. Clone
     if crafty and px.crafty_id:
@@ -2397,9 +2404,11 @@ def main(argv=None):
     plugin_updates = [p for p in proxy.plugins if p.status in ("update", "replace", "unknown")] if proxy else []
     if proxy and (proxy.update_available or plugin_updates):
         say()
-        say("Le proxy %s sera CLONÉ ; seul le clone est mis à jour, l'original reste intact." % proxy.name)
-        if ask_yes_no("Cloner et mettre à jour le proxy %s maintenant, AVANT la migration du serveur ?"
-                      % proxy.name, proxy_status in ("maj", "maj_instable")):
+        clone_name = proxy_clone_name(proxy, crafty, target)
+        say("Le proxy %s va être cloné sous le nom « %s ». Seul ce clone sera mis à jour (Velocity, "
+            "plugins) ; %s reste intact." % (proxy.name, clone_name, proxy.name))
+        if ask_yes_no("Créer le clone « %s » et le mettre à jour, AVANT la migration du serveur ?" % clone_name,
+                      proxy_status in ("maj", "maj_instable")):
             if proxy.update_available and not choose_proxy_build(proxy, target):
                 proxy.latest = None
             confirm_proxy_plugins(proxy, target, args.allow_unstable)
