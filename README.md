@@ -48,6 +48,9 @@
    (`--stale-months`) ou s'il a au moins 2 versions majeures de Minecraft de retard. Le script demande
    alors s'il existe un remplaçant (fork, nouveau projet) et son lien Modrinth : le remplaçant est
    vérifié, pris en compte dans le calcul du maximum, puis installé à la place de l'ancien (dans le clone).
+   Un plugin absent de Modrinth (compatibilité non vérifiable) peut être retiré du clone du proxy
+   (proposé par défaut) : il est conservé à part pour être réinstallé à la main. Les plugins qui
+   n'existent qu'en bêta/alpha pour la version visée demandent confirmation, comme les mods.
 6. **Espace disque** : la taille du serveur est comparée à l'espace libre (copie + 20 % + 500 Mo).
 7. **Clonage** : clone le serveur dans Crafty (action `clone_server`, le clone est renommé
    `<nom> - MC <version>`) ou copie le dossier en mode local.

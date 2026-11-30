@@ -1264,7 +1264,7 @@ PROXY_BLOCKING = ("non", "plugins")
 def proxy_label(px, version, status):
     label = PROXY_LABEL[status]
     if status == "plugins":
-        label += " : " + ", ".join(p.display_name for p in proxy_blockers(px, version))
+        label += " : " + ", ".join(plugin_name(p) for p in proxy_blockers(px, version))
     return label
 
 
@@ -1275,7 +1275,7 @@ def proxy_fallback(px, target, best):
         why = "aucun build de Velocity ne l'accepte"
     else:
         why = "plugin(s) pas encore compatible(s) : %s" % ", ".join(
-            "%s (jusqu'à %s)" % (p.display_name, p.declared_max) for p in proxy_blockers(px, target))
+            "%s (jusqu'à %s)" % (plugin_name(p), p.declared_max) for p in proxy_blockers(px, target))
     warn("Le proxy %s n'accepte pas %s (%s). Le serveur risque d'être INACCESSIBLE via le proxy."
          % (px.name, target, why))
     if best and ask_yes_no("Prendre plutôt %s, la version la plus haute compatible avec le proxy ?" % best, True):
@@ -1424,6 +1424,13 @@ def plugin_supports(p, version):
     return _le(version, p.declared_max)
 
 
+def plugin_name(p):
+    """Nom à afficher : celui du remplaçant s'il y en a un."""
+    if getattr(p, "replacement", None):
+        return "%s (remplace %s)" % (p.replacement.get("title"), p.display_name)
+    return p.display_name
+
+
 def proxy_blockers(px, version):
     return [p for p in px.plugins if plugin_supports(p, version) is False]
 
@@ -1440,7 +1447,7 @@ def proxy_max(px):
         limits.append((vmax, "Velocity"))
     for p in px.plugins:
         if plugin_supports(p, "0.0") and p.declared_max and not p.agnostic:
-            limits.append((p.declared_max, p.display_name))
+            limits.append((p.declared_max, plugin_name(p)))
     if not limits:
         return None, []
     low = min((v for v, _n in limits), key=_version_key)
@@ -1560,7 +1567,7 @@ def print_proxy_target(px, target, release_time):
             elif p.status == "too_old":
                 info = "PAS ENCORE compatible avec %s (déclaré jusqu'à %s)" % (target, p.declared_max)
             else:
-                info = "absent de Modrinth : compatibilité non vérifiable automatiquement"
+                info = "absent de Modrinth : non vérifiable, son retrait du clone sera proposé"
             say("  %s %-28s %-18s %s" % (label, short(p.display_name, 28), short(p.display_version, 18), info))
         if any(p.status == "too_old" for p in px.plugins):
             warn("Au moins un plugin du proxy n'est pas compatible avec %s : le serveur risque d'être "
@@ -1662,12 +1669,31 @@ def crafty_switch_jar(crafty, sid, new_jar, label):
                  % (e, label, old_exe, new_jar))]
 
 
+def confirm_proxy_plugins(px, target, allow_unstable=False):
+    """Avant le clone du proxy : bêtas/alphas à accepter, plugins non vérifiables à retirer."""
+    if not allow_unstable:
+        for p in px.plugins:
+            if p.status in ("update", "replace") and is_unstable(p.new):
+                if not ask_yes_no("Plugin %s : prendre la %s %s ? (sinon il reste en %s dans le clone)" % (
+                        plugin_name(p), p.new["version_type"], p.new["version_number"], p.display_version), True):
+                    p.status, p.new, p.replacement = "kept", None, None
+    unknown = [p for p in px.plugins if p.status == "unknown"]
+    if unknown:
+        say("Plugin(s) absent(s) de Modrinth, compatibilité non vérifiable : %s"
+            % ", ".join(p.display_name for p in unknown))
+        if ask_yes_no("Les retirer du clone du proxy ? (conservés à part, à réinstaller à la main plus tard)",
+                      True):
+            for p in unknown:
+                p.status = "remove"
+
+
 def clone_and_update_proxy(px, crafty, mappings, target, stamp, dry_run=False):
     """Clone le proxy (Crafty, ou copie de dossier) puis met à jour Velocity et les plugins DU CLONE.
     Le proxy d'origine n'est pas modifié. Renvoie (journal, infos du clone ou None)."""
     log = []
     plugins = [p for p in px.plugins if p.status in ("update", "replace")]
-    if not (px.latest or plugins):
+    removed = [p for p in px.plugins if p.status == "remove"]
+    if not (px.latest or plugins or removed):
         return [("ok", "Proxy déjà à jour.")], None
     new_name = "%s - MC %s" % (px.name, target)
 
@@ -1686,6 +1712,8 @@ def clone_and_update_proxy(px, crafty, mappings, target, stamp, dry_run=False):
                 log.append(("info", "[simulation] Velocity du clone -> %s" % px.latest["name"]))
             for p in plugins:
                 log.append(("info", "[simulation] plugin du clone %s -> %s" % (p.display_name, p.new["filename"])))
+            for p in removed:
+                log.append(("info", "[simulation] plugin %s retiré du clone" % p.display_name))
             return log, None
         if running and not crafty.stop_and_wait(px.crafty_id):
             return [("erreur", "Le proxy ne s'est pas arrêté à temps, clone annulé.")], None
@@ -1766,6 +1794,12 @@ def clone_and_update_proxy(px, crafty, mappings, target, stamp, dry_run=False):
                 shutil.move(os.path.join(old, p.filename), cur)
             log.append(("erreur", "Plugin %s : échec (%s), ancienne version conservée dans le clone."
                         % (p.display_name, e)))
+    for p in removed:
+        cur = os.path.join(pdir, p.filename)
+        if os.path.exists(cur):
+            shutil.move(cur, os.path.join(old, p.filename))
+        log.append(("manuel", "Plugin %s retiré du clone du proxy : à réinstaller à la main si besoin "
+                              "(copie dans %s)" % (p.display_name, old)))
     return log, {"name": new_name, "dir": new_dir, "id": new_id}
 
 
@@ -1920,7 +1954,8 @@ def apply_plan(mods, extra, mods_dir, backup_dir, keep_incompatible=False, dry_r
                 log.append(("attention", "%s laissé en place alors qu'il n'est pas vérifié/compatible"
                             % m.display_name))
             else:
-                move_away(m, "pas de version compatible" if m.status == "incompatible" else "non identifié")
+                move_away(m, "pas de version compatible" if m.status == "incompatible"
+                          else "non identifié : à réinstaller à la main si besoin")
     for e in extra:
         if e["new"]:
             fetch(e["new"], "%s (dépendance)" % e["name"])
@@ -2359,7 +2394,7 @@ def main(argv=None):
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     log = []
     proxy_clone = None
-    plugin_updates = [p for p in proxy.plugins if p.status in ("update", "replace")] if proxy else []
+    plugin_updates = [p for p in proxy.plugins if p.status in ("update", "replace", "unknown")] if proxy else []
     if proxy and (proxy.update_available or plugin_updates):
         say()
         say("Le proxy %s sera CLONÉ ; seul le clone est mis à jour, l'original reste intact." % proxy.name)
@@ -2367,6 +2402,7 @@ def main(argv=None):
                       % proxy.name, proxy_status in ("maj", "maj_instable")):
             if proxy.update_available and not choose_proxy_build(proxy, target):
                 proxy.latest = None
+            confirm_proxy_plugins(proxy, target, args.allow_unstable)
             proxy_log, proxy_clone = clone_and_update_proxy(proxy, crafty, mappings, target, stamp,
                                                             args.dry_run)
             log += proxy_log

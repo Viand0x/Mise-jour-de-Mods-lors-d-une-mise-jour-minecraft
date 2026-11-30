@@ -107,7 +107,8 @@ class FakeApis(object):
                     self.version(OLDMOD, "1.0", self.jars["oldmod"], ["1.21.1"], date="2025-01-01")]
         if pid == VIAVERSION:
             top = getattr(self, "via_max", ["1.21.3", "1.21.4"])
-            return [self.version(VIAVERSION, "5.2.0", b"via-new", top, date="2026-02-01"),
+            return [self.version(VIAVERSION, "5.2.0", b"via-new", top, date="2026-02-01",
+                                 vtype=getattr(self, "via_type", "release")),
                     self.version(VIAVERSION, "5.0.0", self.jars["viaversion"], ["1.21.1"], date="2025-01-01")]
         if pid == FABRIC_API:
             return [self.version(FABRIC_API, "0.110.0", b"fabric-api", ["1.21.3", "1.21.4"])]
@@ -206,7 +207,7 @@ class OfflineTest(unittest.TestCase):
             jars[name] = read(p)
         self.apis = FakeApis(jars)
 
-    def make_proxy(self, port=25566, name="proxy", entry="survie", epicguard=False):
+    def make_proxy(self, port=25566, name="proxy", entry="survie", epicguard=False, homemade=False):
         px = os.path.join(self.tmp, name)
         os.makedirs(os.path.join(px, "logs"))
         os.makedirs(os.path.join(px, "plugins"))
@@ -221,6 +222,9 @@ class OfflineTest(unittest.TestCase):
         make_jar(via, extra={"velocity-plugin.json": '{"id": "viaversion", "name": "ViaVersion", "version": "5.0.0"}'})
         self.apis.jars["viaversion"] = read(via)
         self.apis.h["viaversion"] = hashlib.sha1(read(via)).hexdigest()
+        if homemade:   # plugin absent de Modrinth
+            make_jar(os.path.join(px, "plugins", "MonPlugin-1.0.jar"),
+                     extra={"velocity-plugin.json": '{"id": "monplugin", "name": "MonPlugin", "version": "1.0"}'})
         if epicguard:
             eg = os.path.join(px, "plugins", "EpicGuard-7.0.jar")
             make_jar(eg, extra={"velocity-plugin.json": '{"id": "epicguard", "name": "EpicGuard", "version": "7.0"}'})
@@ -445,6 +449,47 @@ class OfflineTest(unittest.TestCase):
         self.assertIn("remplacé par « EpicGuard Plus » : déclaré jusqu'à Minecraft 1.21.4", out)
         self.assertIn("=> Minecraft maximal avec ce proxy : 1.21.4", out)
         self.assertIn("[REM] EpicGuard", out)
+
+    def test_replacement_named_in_limit(self):
+        px = self.make_proxy(epicguard=True)
+        self.apis.via_max = ["1.21.3", "1.21.4"]
+        real = self.apis.project_versions
+
+        def plus_until_1213(pid):   # le remplaçant ne va que jusqu'à 1.21.3
+            if pid == EPICPLUS:
+                return [self.apis.version(EPICPLUS, "8.1", b"epic-plus", ["1.21.3"], date="2026-10-01")]
+            return real(pid)
+        self.apis.project_versions = plus_until_1213
+        code, out = self.run_replacing("epicguardplus", "--analyse-only", "--proxy-dir", px)
+        self.assertIn("limité par : EpicGuard Plus (remplace EpicGuard))", out)
+        self.assertIn("proxy : plugin(s) pas encore compatible(s) : EpicGuard Plus (remplace EpicGuard)", out)
+
+    def test_unverifiable_plugin_removed_from_clone(self):
+        px = self.make_proxy(homemade=True)
+        code, out = self.run_main("--target", "1.21.3", "--analyse-only", "--proxy-dir", px)
+        self.assertIn("absent de Modrinth : non vérifiable, son retrait du clone sera proposé", out)
+        self.assertIn("(sans compter : MonPlugin, non vérifiable)", out)
+        asked = []
+        code, out = self.run_main("--target", "1.21.3", "--proxy-dir", px,
+                                  answers=lambda q, d=True: asked.append(q) or True)
+        self.assertEqual(code, 0, out)
+        self.assertTrue(any(q.startswith("Les retirer du clone du proxy ?") for q in asked), asked)
+        self.assertIn("Plugin MonPlugin retiré du clone du proxy : à réinstaller à la main", out)
+        clone = px + "_1.21.3"
+        self.assertEqual(os.listdir(os.path.join(clone, "plugins")), ["P1OZGk5p-5.2.0.jar"])
+        old = [f for f in os.listdir(clone) if f.startswith("anciens_fichiers_")][0]
+        self.assertIn("MonPlugin-1.0.jar", os.listdir(os.path.join(clone, old)))
+        self.assertIn("MonPlugin-1.0.jar", os.listdir(os.path.join(px, "plugins")))   # original intact
+
+    def test_beta_plugin_declined_is_kept(self):
+        px = self.make_proxy()
+        self.apis.via_type = "beta"
+        asked = []
+        code, out = self.run_main("--target", "1.21.3", "--proxy-dir", px,
+                                  answers=lambda q, d=True: asked.append(q) or "prendre la beta" not in q)
+        self.assertEqual(code, 0, out)
+        self.assertTrue(any(q.startswith("Plugin ViaVersion : prendre la beta 5.2.0 ?") for q in asked), asked)
+        self.assertEqual(os.listdir(os.path.join(px + "_1.21.3", "plugins")), ["ViaVersion-5.0.0.jar"])
 
     def test_stale_plugin_replaced_in_proxy_clone(self):
         px = self.make_proxy(epicguard=True)
