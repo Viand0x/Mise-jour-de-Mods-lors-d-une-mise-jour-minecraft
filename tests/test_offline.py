@@ -116,12 +116,19 @@ class FakeApis(object):
 
     def __call__(self, url, method="GET", payload=None, **kw):
         if url == mm.MOJANG_MANIFEST:
-            return {"versions": [
+            versions = [
                 {"id": "1.21.4", "type": "release", "releaseTime": "2024-12-03"},
                 {"id": "24w46a", "type": "snapshot", "releaseTime": "2024-11-13"},
                 {"id": "1.21.3", "type": "release", "releaseTime": "2024-10-23"},
                 {"id": "1.21.1", "type": "release", "releaseTime": "2024-08-08"},
-            ]}
+            ]
+            for v in versions:   # fiche de version (Java requis) seulement si le test le demande
+                if v["id"] in getattr(self, "java_req", {}):
+                    v["url"] = "https://piston.example/%s.json" % v["id"]
+            return {"versions": versions}
+        if url.startswith("https://piston.example/"):
+            vid = url.rsplit("/", 1)[1][:-5]
+            return {"id": vid, "javaVersion": {"component": "java-runtime", "majorVersion": self.java_req[vid]}}
         if url == mm.PAPER_FILL_VELOCITY:
             return {"versions": {"3.0.0": ["3.3.0-SNAPSHOT", "3.4.0-SNAPSHOT"],
                                  "4.0.0": ["4.0.0", "4.1.0-SNAPSHOT"]}}
@@ -718,6 +725,10 @@ class OfflineTest(unittest.TestCase):
 
             def patch(self, sid, fields):
                 self.patches.append((sid, fields))
+                fields = dict(fields)
+                if "java_selection" in fields:   # comme Crafty : 1er mot de la commande remplacé
+                    cmd = self.items[sid]["execution_command"].split(" ", 1)
+                    self.items[sid]["execution_command"] = '"%s" %s' % (fields.pop("java_selection"), cmd[1])
                 self.items[sid].update(fields)
         return FakeCrafty
 
@@ -729,7 +740,8 @@ class OfflineTest(unittest.TestCase):
         Fake = self.make_fake_crafty(px, existing=["Survie - MC 1.21.3"])
         fake = Fake()
         out = io.StringIO()
-        with mock.patch.object(mm, "Crafty", lambda *a, **kw: fake), \
+        with self.java_setup({21: "/jvm/21/bin/java", 25: "/jvm/25/bin/java"}), \
+                mock.patch.object(mm, "Crafty", lambda *a, **kw: fake), \
                 mock.patch.object(mm, "http_request", self.apis), \
                 mock.patch.object(mm, "download_file", self.apis.download), \
                 mock.patch.object(mm, "ask_yes_no", lambda q, d=True: True), redirect_stdout(out):
@@ -740,11 +752,62 @@ class OfflineTest(unittest.TestCase):
         names = sorted(v["server_name"] for v in fake.items.values())
         self.assertIn("Proxy - MC 1.21.3", names)
         self.assertIn("Survie - MC 1.21.3 #2", names)              # « Survie - MC 1.21.3 » existait déjà
-        # Aucun changement de commande de lancement : les jars gardent leur nom
+        # Aucun changement de nom de jar ; seul le Java du clone du serveur est réglé
         self.assertEqual([f for _sid, f in fake.patches if "execution_command" in f or "executable" in f], [])
+        self.assertIn(("clone-srv", {"java_selection": "/jvm/25/bin/java"}), fake.patches)
+        self.assertEqual(fake.items["clone-srv"]["execution_command"],
+                         '"/jvm/25/bin/java" -Xmx2G -jar fabric-server-launch.jar nogui')
+        self.assertEqual(fake.items["srv"]["execution_command"], "java -Xmx2G -jar fabric-server-launch.jar nogui")
+        self.assertIn("Crafty : clone réglé sur /jvm/25/bin/java", out)
         self.assertEqual(read(os.path.join(self.tmp, "clone-srv", "fabric-server-launch.jar")), b"fabric-launcher")
         self.assertEqual(mm.velocity_supported_versions(os.path.join(self.tmp, "clone-prx", "velocity.jar")),
                          {"1.21", "1.21.1", "1.21.2", "1.21.3"})
+
+    def test_java_helpers(self):
+        self.assertEqual(mm._java_major("25.0.5"), 25)
+        self.assertEqual(mm._java_major("1.8.0_402"), 8)
+        self.assertEqual(mm.command_java('"/usr/lib/jvm/t25/bin/java" -Xmx2G -jar a.jar nogui'),
+                         "/usr/lib/jvm/t25/bin/java")
+        self.assertEqual(mm.command_java("java -jar a.jar"), "java")
+        jvm = os.path.join(self.tmp, "jvm", "temurin-25-jre", "bin")
+        os.makedirs(jvm)
+        open(os.path.join(jvm, "java"), "w").close()
+        with open(os.path.join(self.tmp, "jvm", "temurin-25-jre", "release"), "w") as f:
+            f.write('IMPLEMENTOR="Eclipse Adoptium"\nJAVA_VERSION="25.0.5"\n')
+        self.assertEqual(mm.java_major_of(os.path.join(jvm, "java")), 25)
+        # Java du serveur : ligne « - java 21 » de la liste des mods de Fabric
+        with open(os.path.join(self.srv, "logs", "latest.log"), "a") as f:
+            f.write("[main/INFO]: Loading 74 mods:\n\t- fabric-api 0.1\n\t- java 21\n")
+        self.assertEqual(mm.current_java(self.srv, "java -jar x.jar"), (21, "logs/latest.log (dernier démarrage)"))
+        # Un chemin explicite dans la commande prime sur le log
+        self.assertEqual(mm.current_java(self.srv, '"%s" -jar x.jar' % os.path.join(jvm, "java"))[0], 25)
+
+    def java_setup(self, installs):
+        self.apis.java_req = {"1.21.3": 25, "1.21.4": 25}
+        with open(os.path.join(self.srv, "logs", "latest.log"), "a") as f:
+            f.write("\t- java 21\n")
+        return mock.patch.object(mm, "java_installs", lambda: (installs, True))
+
+    def test_java_analysis(self):
+        with self.java_setup({21: "/jvm/21/bin/java", 25: "/jvm/25/bin/java"}):
+            code, out = self.run_main("--target", "1.21.3", "--analyse-only")
+        self.assertIn("Minecraft 1.21.3 requiert Java 25 (manifeste Mojang).", out)
+        self.assertIn("Le serveur utilise Java 21 (d'après : logs/latest.log (dernier démarrage)).", out)
+        self.assertIn("Java installés : 21 (/jvm/21/bin/java), 25 (/jvm/25/bin/java)", out)
+        self.assertIn("Java 21 ne suffit pas : le clone sera réglé sur Java 25 (/jvm/25/bin/java).", out)
+
+    def test_java_missing_aborts_by_default(self):
+        with self.java_setup({21: "/jvm/21/bin/java"}):
+            code, out = self.run_main("--target", "1.21.3",
+                                      answers=lambda q, d=True: d if q.startswith("Java 25") else True)
+        self.assertIn("Aucun Java 25 ou plus récent n'est installé", out)
+        self.assertIn("Abandon", out)
+        self.assertFalse(os.path.exists(self.srv + "_1.21.3"))
+
+    def test_java_local_mode_note(self):
+        with self.java_setup({21: "/jvm/21/bin/java", 25: "/jvm/25/bin/java"}):
+            code, out = self.run_main("--target", "1.21.3", answers=lambda q, d=True: True)
+        self.assertIn("Lance le clone avec Java 25 : /jvm/25/bin/java", out)
 
     def test_launch_jar_name(self):
         self.assertEqual(mm.launch_jar_name("java -Xms1024M -Xmx2048M -jar fabric-server-launch.jar nogui"),

@@ -54,10 +54,16 @@
    Si la version **installée** d'un plugin ne déclare pas la version visée alors qu'une version plus
    récente la déclare, sa mise à jour est jugée **nécessaire** (même si Velocity convient déjà) : le
    proxy est marqué « mise à jour de plugin(s) requise » et le clone du proxy est proposé par défaut.
-6. **Espace disque** : la taille du serveur est comparée à l'espace libre (copie + 20 % + 500 Mo).
-7. **Clonage** : clone le serveur dans Crafty (action `clone_server`, le clone est renommé
+6. **Java** : la version de Java requise par la version visée est lue dans le manifeste Mojang
+   (ex. Java 25 pour 26.x) et comparée à celle du serveur (chemin dans la commande Crafty, sinon ligne
+   `- java N` de `logs/latest.log`, sinon processus en cours, sinon `java` du terminal). Si elle ne
+   suffit pas, le clone est réglé sur un Java installé adapté (même liste que Crafty :
+   `update-alternatives --list java`), via le choix de Java de Crafty. Si aucun n'est installé, le
+   script le signale et refuse de continuer par défaut.
+7. **Espace disque** : la taille du serveur est comparée à l'espace libre (copie + 20 % + 500 Mo).
+8. **Clonage** : clone le serveur dans Crafty (action `clone_server`, le clone est renommé
    `<nom> - MC <version>`) ou copie le dossier en mode local.
-8. **Mise à jour du clone** : télécharge les nouvelles versions (empreintes vérifiées), met de côté
+9. **Mise à jour du clone** : télécharge les nouvelles versions (empreintes vérifiées), met de côté
    les anciennes, les mods incompatibles et non identifiés dans `mods_retires_<ancienne version>_<date>/`,
    et écrit un rapport `rapport_migration_<date>.md`.
    Pour **Fabric**, le lanceur serveur est aussi téléchargé. Il est installé **sous le nom du jar que

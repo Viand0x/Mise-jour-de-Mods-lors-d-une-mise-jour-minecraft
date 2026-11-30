@@ -19,13 +19,16 @@ Uniquement la bibliothèque standard Python (3.8+). Aucun `pip install` nécessa
 import argparse
 import atexit
 import getpass
+import glob
 import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import ssl
+import subprocess
 import sys
 import tempfile
 import time
@@ -1031,6 +1034,184 @@ def load_proxy(name, path, crafty_id=None):
         px.jar = next((e for e in sorted(os.listdir(path))
                        if e.lower().startswith("velocity") and e.lower().endswith(".jar")), None)
     return px
+
+
+# --------------------------------------------------------------------------- #
+#  Java
+# --------------------------------------------------------------------------- #
+
+UPDATE_ALTERNATIVES = ("/usr/bin/update-alternatives", "/usr/sbin/update-alternatives")
+JVM_GLOB = "/usr/lib/jvm/*/bin/java"
+
+
+def _java_major(text):
+    """'25.0.5' -> 25 ; '1.8.0_402' -> 8."""
+    m = re.match(r"(\d+)(?:\.(\d+))?", text or "")
+    if not m:
+        return None
+    major = int(m.group(1))
+    return int(m.group(2) or 0) if major == 1 else major
+
+
+def java_major_of(java_bin):
+    """Version majeure d'un binaire java : fichier « release » du JDK/JRE, sinon `java -version`."""
+    real = os.path.realpath(java_bin)
+    release = os.path.join(os.path.dirname(os.path.dirname(real)), "release")
+    try:
+        with open(release, encoding="utf-8", errors="replace") as f:
+            m = re.search(r'^JAVA_VERSION="([^"]+)"', f.read(), re.M)
+        if m:
+            return _java_major(m.group(1))
+    except OSError:
+        pass
+    try:
+        res = subprocess.run([java_bin, "-version"], capture_output=True, text=True, timeout=20)
+        m = re.search(r'version "([^"]+)"', res.stderr + res.stdout)
+        return _java_major(m.group(1)) if m else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def java_installs():
+    """Java installés : {version majeure: chemin du binaire java}, et True si la liste vient
+    d'update-alternatives (la même que celle que Crafty propose)."""
+    paths, from_ua = [], False
+    for ua in UPDATE_ALTERNATIVES:
+        if os.path.exists(ua):
+            try:
+                out = subprocess.check_output([ua, "--list", "java"], text=True, timeout=20,
+                                              stderr=subprocess.DEVNULL)
+                paths = [l.strip() for l in out.splitlines() if l.strip()]
+                from_ua = bool(paths)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            break
+    if not paths:
+        paths = sorted(glob.glob(JVM_GLOB))
+    found = {}
+    for path in paths:
+        major = java_major_of(path)
+        if major and major not in found:
+            found[major] = path
+    return found, from_ua
+
+
+def required_java(versions, target):
+    """Version majeure de Java requise par une version de Minecraft (manifeste Mojang), ou None."""
+    v = next((x for x in versions if x.get("id") == target), None)
+    if not v or not v.get("url"):
+        return None
+    try:
+        return ((http_request(v["url"]) or {}).get("javaVersion") or {}).get("majorVersion")
+    except Exception:
+        return None
+
+
+def command_java(command):
+    """Premier mot de la commande de lancement (« java » ou un chemin)."""
+    try:
+        parts = shlex.split(command or "")
+    except ValueError:
+        parts = (command or "").split()
+    return parts[0] if parts else None
+
+
+def find_pid_by_cwd(d):
+    if not os.path.isdir("/proc"):
+        return None
+    d = os.path.realpath(d)
+    for pid in os.listdir("/proc"):
+        if pid.isdigit():
+            try:
+                if os.path.realpath(os.readlink("/proc/%s/cwd" % pid)) == d:
+                    return pid
+            except OSError:
+                continue
+    return None
+
+
+def current_java(server_dir, command=None):
+    """(version majeure, source) du Java utilisé par le serveur, du plus fiable au moins fiable."""
+    first = command_java(command)
+    if first and first != "java" and os.path.isfile(first):
+        major = java_major_of(first)
+        if major:
+            return major, "commande de lancement (%s)" % first
+    log = os.path.join(server_dir, "logs", "latest.log")
+    if os.path.isfile(log):
+        try:
+            with open(log, encoding="utf-8", errors="replace") as f:
+                m = re.search(r"^\s*- java (\d+)", f.read(300000), re.M)   # liste des mods de Fabric
+            if m:
+                return int(m.group(1)), "logs/latest.log (dernier démarrage)"
+        except OSError:
+            pass
+    pid = find_pid_by_cwd(server_dir)
+    if pid:
+        try:
+            exe = os.readlink("/proc/%s/exe" % pid)
+            major = java_major_of(exe)
+            if major:
+                return major, "processus en cours (%s)" % exe
+        except OSError:
+            pass
+    path = shutil.which("java")
+    if path:
+        major = java_major_of(path)
+        if major:
+            return major, "java de ce terminal (%s) : Crafty peut en utiliser un autre" % path
+    return None, "inconnu"
+
+
+def check_java(versions, target, server_dir, command=None):
+    """Affiche le Java requis / utilisé / installé. Renvoie un dict :
+    need, current, path (Java à imposer au clone, ou None), missing (bool), from_ua."""
+    need = required_java(versions, target)
+    cur, src = current_java(server_dir, command)
+    installs, from_ua = java_installs()
+    res = {"need": need, "current": cur, "path": None, "missing": False, "from_ua": from_ua}
+    if not need:
+        say("Version de Java requise par Minecraft %s : inconnue (manifeste Mojang sans l'information)." % target)
+        return res
+    say("Minecraft %s requiert Java %s (manifeste Mojang)." % (target, need))
+    say("Le serveur utilise Java %s (d'après : %s)." % (cur or "?", src))
+    if installs:
+        say("Java installés : %s" % ", ".join("%s (%s)" % (k, v) for k, v in sorted(installs.items())))
+    if cur and cur >= need:
+        say("[OK] Pas de changement de Java nécessaire.")
+        return res
+    ok = sorted(k for k in installs if k >= need)
+    if ok:
+        res["path"] = installs[ok[0]]
+        warn("Java %s ne suffit pas : le clone sera réglé sur Java %s (%s)." % (cur or "?", ok[0], res["path"]))
+    else:
+        res["missing"] = True
+        warn("Aucun Java %s ou plus récent n'est installé : le clone NE DÉMARRERA PAS tant qu'il ne l'est pas "
+             "(ex. paquet temurin-%s-jre, puis le choisir dans la configuration du serveur dans Crafty)."
+             % (need, need))
+    return res
+
+
+def apply_java(crafty, sid, java_path, from_ua, label):
+    """Règle le Java d'un serveur Crafty. Renvoie des lignes de journal."""
+    if from_ua:
+        # Même mécanisme que le menu « Java » de Crafty : la commande est réécrite avec ce chemin.
+        try:
+            crafty.patch(sid, {"java_selection": java_path})
+            cmd = (crafty.server(sid) or {}).get("execution_command") or ""
+            if java_path in cmd:
+                return [("ok", "Crafty : %s réglé sur %s" % (label, java_path))]
+        except Exception as e:
+            return [("manuel", "Crafty n'a pas accepté le choix de Java (%s) : dans la configuration de %s, "
+                               "choisis %s." % (e, label, java_path))]
+    try:
+        cmd = (crafty.server(sid) or {}).get("execution_command") or ""
+        new_cmd = re.sub(r'^\s*("[^"]+"|\S+)', lambda m: '"%s"' % java_path, cmd, count=1)
+        crafty.patch(sid, {"execution_command": new_cmd})
+        return [("ok", "Crafty : commande de %s réglée sur %s" % (label, java_path))]
+    except Exception as e:
+        return [("manuel", "Impossible de régler Java automatiquement (%s) : dans la configuration de %s, "
+                           "choisis %s." % (e, label, java_path))]
 
 
 def is_dir_running(d):
@@ -2506,7 +2687,11 @@ def main(argv=None):
         proxy_status = print_proxy_target(proxy, target, release.get(target))
 
     # ------------------------------------------------------------ espace disque
-    title("7. Espace disque")
+    title("7. Java")
+    java = check_java(versions, target, server_dir, (server_info or {}).get("execution_command"))
+
+    # ------------------------------------------------------------ espace disque
+    title("8. Espace disque")
     dest_parent = os.path.dirname(os.path.abspath(args.dest_dir) if args.dest_dir
                                   else server_dir.rstrip("/\\"))
     disk_ok = check_disk(server_dir, dest_parent)
@@ -2525,6 +2710,11 @@ def main(argv=None):
             say("Abandon. Rien n'a été modifié.")
             return 0
     if not disk_ok and not ask_yes_no("Espace disque insuffisant. Continuer quand même ?", False):
+        say("Abandon. Rien n'a été modifié.")
+        return 0
+    if java["missing"] and not ask_yes_no(
+            "Java %s n'est pas installé : le clone ne pourra pas démarrer avant. Continuer quand même ?"
+            % java["need"], False):
         say("Abandon. Rien n'a été modifié.")
         return 0
 
@@ -2553,7 +2743,7 @@ def main(argv=None):
                 warn("Sans mise à jour du proxy, les joueurs en %s ne pourront pas se connecter." % target)
 
     # ------------------------------------------------------------ clone / copie
-    title("8. Nouvelle installation")
+    title("9. Nouvelle installation")
     new_dir, new_id = None, None
     if crafty:
         if not ask_yes_no("Cloner '%s' dans Crafty pour la version %s ?" % (
@@ -2606,7 +2796,7 @@ def main(argv=None):
             say("Copie terminée : %s" % new_dir)
 
     # ---------------------------------------------------------- téléchargements
-    title("9. Mise à jour des mods dans la nouvelle installation")
+    title("10. Mise à jour des mods dans la nouvelle installation")
     new_mods_dir = os.path.join(new_dir, "mods")
     backup_dir = os.path.join(new_dir, "mods_retires_%s_%s" % (current, stamp))
     # Les objets Mod pointent vers l'ancien dossier : seuls les noms de fichiers servent ici.
@@ -2618,6 +2808,15 @@ def main(argv=None):
                                      current)
         except Exception as e:
             log.append(("erreur", "Mise à jour du jar serveur impossible : %s" % e))
+    if java["path"]:
+        if args.dry_run:
+            log.append(("info", "[simulation] Java du clone -> %s" % java["path"]))
+        elif crafty and new_id:
+            log += apply_java(crafty, new_id, java["path"], java["from_ua"], "clone")
+        else:
+            log.append(("manuel", "Lance le clone avec Java %s : %s" % (java["need"], java["path"])))
+    elif java["missing"]:
+        log.append(("manuel", "Installe Java %s et choisis-le pour le clone avant de le démarrer." % java["need"]))
     for lvl, txt in log[proxy_log_len:]:
         say("  %-9s %s" % ("[" + lvl + "]", txt))
 
