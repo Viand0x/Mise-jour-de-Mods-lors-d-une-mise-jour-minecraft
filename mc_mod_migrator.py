@@ -1765,21 +1765,32 @@ def clone_and_update_proxy(px, crafty, mappings, target, stamp, dry_run=False):
     os.makedirs(old, exist_ok=True)
     copy_owner(new_dir, old)
     if px.latest:
-        name = px.latest["name"]
-        dest = os.path.join(new_dir, name)
-        try:
+        def fetch(dest):
             if px.latest.get("local") and os.path.isfile(px.latest["local"]):
                 shutil.copy2(px.latest["local"], dest)
             else:
                 download_file(px.latest["url"], dest, {"sha256": px.latest.get("sha256")})
-            copy_owner(new_dir, dest)
-            if px.jar and px.jar != name and os.path.isfile(os.path.join(new_dir, px.jar)):
+        # Nom du jar : celui de la commande de lancement Crafty du clone (rien à changer dans Crafty) ;
+        # sans Crafty, celui en place s'il ne contient pas de numéro de version.
+        if new_id:
+            name = crafty_launch_jar(crafty, new_id)
+        else:
+            name = px.jar if px.jar and not (px.version and px.version in px.jar) else None
+        keep = bool(name)
+        name = name or px.latest["name"]
+        try:
+            replace_launch_jar(new_dir, name, old, fetch)
+            if not keep and px.jar and px.jar != name and os.path.isfile(os.path.join(new_dir, px.jar)):
                 shutil.move(os.path.join(new_dir, px.jar), os.path.join(old, px.jar))
-            log.append(("ok", "Velocity du clone : %s" % name))
-            if new_id:
-                log += crafty_switch_jar(crafty, new_id, name, "clone du proxy")
-            else:
-                log.append(("manuel", "Lance le clone du proxy avec %s au lieu de %s." % (name, px.jar)))
+            log.append(("ok", "Clone du proxy : Velocity %s build %s installé%s" % (
+                px.latest["version"], px.latest["build"],
+                " sous le nom %s (celui de la commande de lancement, ancien mis de côté)" % name
+                if name != px.latest["name"] else "")))
+            if not keep:
+                if new_id:
+                    log += crafty_switch_jar(crafty, new_id, name, "clone du proxy")
+                else:
+                    log.append(("manuel", "Lance le clone du proxy avec %s au lieu de %s." % (name, px.jar)))
         except Exception as e:
             log.append(("erreur", "Téléchargement de Velocity impossible (%s) : jar du clone inchangé." % e))
     pdir = os.path.join(new_dir, "plugins")
@@ -1971,8 +1982,34 @@ def apply_plan(mods, extra, mods_dir, backup_dir, keep_incompatible=False, dry_r
     return log
 
 
-def fabric_server_jar(target, dest_dir, dry_run=False):
-    """Télécharge le lanceur serveur Fabric pour `target`. Renvoie le nom du jar."""
+def launch_jar_name(command):
+    """Nom du jar dans une commande de lancement (« java -Xmx2G -jar fabric-server-launch.jar nogui »)."""
+    m = re.search(r"-jar\s+(?:\"([^\"]+)\"|'([^']+)'|(\S+))", command or "")
+    return (m.group(1) or m.group(2) or m.group(3)) if m else None
+
+
+def crafty_launch_jar(crafty, sid):
+    """Jar lancé par Crafty pour ce serveur, lu dans sa commande d'exécution (API)."""
+    try:
+        return launch_jar_name((crafty.server(sid) or {}).get("execution_command"))
+    except Exception:
+        return None
+
+
+def replace_launch_jar(directory, jar_name, backup_dir, fetch):
+    """Installe un nouveau jar SOUS LE MÊME NOM que l'ancien, qui est mis de côté.
+    fetch(chemin) écrit le nouveau fichier ; s'il échoue, l'ancien jar n'est pas touché."""
+    dest = os.path.join(directory, jar_name)
+    tmp = dest + ".nouveau"
+    fetch(tmp)
+    if os.path.isfile(dest):
+        shutil.move(dest, os.path.join(backup_dir, os.path.basename(jar_name)))
+    os.replace(tmp, dest)
+    copy_owner(directory, dest)
+
+
+def fabric_launcher(target):
+    """(URL, nom par défaut) du lanceur serveur Fabric pour `target`."""
     loaders = http_request("%s/versions/loader/%s" % (FABRIC_META, urllib.parse.quote(target)))
     if not loaders:
         raise RuntimeError("Fabric ne supporte pas encore %s" % target)
@@ -1982,15 +2019,16 @@ def fabric_server_jar(target, dest_dir, dry_run=False):
     installer = next((i["version"] for i in installers if i.get("stable")), installers[0]["version"])
     name = "fabric-server-mc.%s-loader.%s-launcher.%s.jar" % (target, loader, installer)
     url = "%s/versions/loader/%s/%s/%s/server/jar" % (FABRIC_META, target, loader, installer)
-    if not dry_run:
-        download_file(url, os.path.join(dest_dir, name))
-        copy_owner(dest_dir, os.path.join(dest_dir, name))
-    return name
+    return url, name
 
 
 def update_server_jar(loader, target, new_dir, backup_dir, crafty=None, new_id=None,
-                      dry_run=False):
-    """Remplace le jar serveur quand c'est automatisable (Fabric). Renvoie des lignes de journal."""
+                      dry_run=False, current=None):
+    """Remplace le lanceur serveur quand c'est automatisable (Fabric). Renvoie des lignes de journal.
+
+    Le nouveau lanceur prend le NOM du jar que Crafty lance (lu dans sa commande d'exécution) :
+    rien à changer dans Crafty. Sans Crafty, le nom du lanceur en place est gardé s'il ne contient
+    pas de numéro de version."""
     log = []
     if loader != "fabric":
         hint = {
@@ -2000,28 +2038,49 @@ def update_server_jar(loader, target, new_dir, backup_dir, crafty=None, new_id=N
         }.get(loader, "le site du loader")
         log.append(("manuel", "Jar serveur %s à mettre à jour à la main pour %s : %s" % (loader, target, hint)))
         return log
-    name = fabric_server_jar(target, new_dir, dry_run)
-    log.append(("ok", "Lanceur Fabric %s %s" % (name, "(simulation)" if dry_run else "téléchargé")))
-    # L'ancien server.jar vanilla (utilisé par le lanceur Fabric) doit être re-téléchargé
+    url, default_name = fabric_launcher(target)
+    if crafty and new_id:
+        name = crafty_launch_jar(crafty, new_id)
+    else:
+        existing = sorted(e for e in os.listdir(new_dir)
+                          if e.lower().startswith("fabric-server") and e.lower().endswith(".jar"))
+        name = next((e for e in existing if not (current and current in e)), None)
+    keep = bool(name)
+    name = name or default_name
+    if dry_run:
+        log.append(("info", "[simulation] lanceur Fabric %s installé sous le nom %s" % (default_name, name)))
+    else:
+        replace_launch_jar(new_dir, name, backup_dir, lambda dest: download_file(url, dest))
+        log.append(("ok", "Lanceur Fabric %s installé%s" % (
+            default_name, " sous le nom %s (celui de la commande de lancement, ancien mis de côté)" % name
+            if name != default_name else "")))
+    if not keep:
+        if crafty and new_id and not dry_run:
+            log += crafty_switch_jar(crafty, new_id, name, "clone")
+        elif not crafty:
+            log.append(("manuel", "Pense à lancer le serveur avec %s au lieu de l'ancien jar." % name))
+
+    # Minecraft « vanilla » utilisé par le lanceur : à re-télécharger, et à renommer s'il porte la version
     props = os.path.join(new_dir, "fabric-server-launcher.properties")
     vanilla = "server.jar"
+    text = None
     if os.path.isfile(props):
         with open(props, encoding="utf-8", errors="replace") as f:
-            m = re.search(r"^serverJar=(.+)$", f.read(), re.M)
-            if m:
-                vanilla = m.group(1).strip()
+            text = f.read()
+        m = re.search(r"^serverJar=(.+)$", text, re.M)
+        if m:
+            vanilla = m.group(1).strip()
     vpath = os.path.join(new_dir, vanilla)
     if os.path.isfile(vpath) and not dry_run:
         shutil.move(vpath, os.path.join(backup_dir, os.path.basename(vanilla)))
-        log.append(("info", "%s (vanilla %s) mis de côté : le lanceur Fabric re-téléchargera le bon"
-                    % (vanilla, "ancienne version")))
-    if crafty and new_id:
-        if dry_run:
-            log.append(("info", "[simulation] Crafty : executable -> %s" % name))
-        else:
-            log += crafty_switch_jar(crafty, new_id, name, "clone")
-    else:
-        log.append(("manuel", "Pense à lancer le serveur avec %s au lieu de l'ancien jar." % name))
+        log.append(("info", "%s (Minecraft %s) mis de côté : le lanceur Fabric téléchargera le %s"
+                    % (vanilla, current or "d'origine", target)))
+    if text is not None and current and current in vanilla:
+        new_vanilla = vanilla.replace(current, target)
+        if not dry_run:
+            with open(props, "w", encoding="utf-8") as f:
+                f.write(re.sub(r"^serverJar=.+$", "serverJar=" + new_vanilla, text, flags=re.M))
+        log.append(("ok", "fabric-server-launcher.properties : serverJar=%s -> %s" % (vanilla, new_vanilla)))
     return log
 
 
@@ -2484,7 +2543,8 @@ def main(argv=None):
     log += apply_plan(mods, extra, new_mods_dir, backup_dir, args.keep_incompatible, args.dry_run)
     if not args.no_server_jar:
         try:
-            log += update_server_jar(loader, target, new_dir, backup_dir, crafty, new_id, args.dry_run)
+            log += update_server_jar(loader, target, new_dir, backup_dir, crafty, new_id, args.dry_run,
+                                     current)
         except Exception as e:
             log.append(("erreur", "Mise à jour du jar serveur impossible : %s" % e))
     for lvl, txt in log[proxy_log_len:]:

@@ -40,7 +40,7 @@
    Le script propose ensuite de **cloner** le proxy **avant** la migration du serveur : Crafty exige
    qu'il soit arrêté le temps de la copie, il est redémarré tel quel juste après. Seul le clone
    (renommé `<proxy> - MC <version>`) reçoit le nouveau Velocity et les plugins à jour, avec sa
-   commande de lancement mise à jour dans Crafty. Le proxy d'origine reste intact : la bascule
+   jar installé sous le nom que lance Crafty (comme pour le serveur). Le proxy d'origine reste intact : la bascule
    consiste à arrêter le proxy et le serveur d'origine puis démarrer les deux clones, et le retour
    arrière à faire l'inverse.
    **Plugins et mods anciens** : un plugin qui limite le proxy, ou un mod sans version pour la version
@@ -57,8 +57,11 @@
 8. **Mise à jour du clone** : télécharge les nouvelles versions (empreintes vérifiées), met de côté
    les anciennes, les mods incompatibles et non identifiés dans `mods_retires_<ancienne version>_<date>/`,
    et écrit un rapport `rapport_migration_<date>.md`.
-   Pour **Fabric**, le lanceur serveur est aussi téléchargé et la commande de lancement du clone mise à jour
-   dans Crafty. Pour Forge / NeoForge / Quilt, le script indique la marche à suivre.
+   Pour **Fabric**, le lanceur serveur est aussi téléchargé. Il est installé **sous le nom du jar que
+   lance Crafty** (lu dans la commande d'exécution du serveur via l'API, ex.
+   `java -Xmx2G -jar fabric-server-launch.jar nogui`), l'ancien étant mis de côté : rien à changer dans
+   Crafty. La ligne `serverJar` de `fabric-server-launcher.properties` est renommée si elle porte
+   l'ancienne version. Pour Forge / NeoForge / Quilt, le script indique la marche à suivre.
 
 Loaders gérés : Fabric, Quilt, Forge, NeoForge.
 

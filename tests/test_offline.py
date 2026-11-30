@@ -549,7 +549,7 @@ class OfflineTest(unittest.TestCase):
         self.assertIn("3.4.0-SNAPSHOT build 450", out)
         self.assertIn("3) 4.1.0-SNAPSHOT build 20", out)  # snapshots proposés, mais après
         self.assertIn("Changement de version MAJEURE de Velocity (3 -> 4)", out)
-        self.assertIn("Velocity du clone : velocity-4.0.0-5.jar", out)
+        self.assertIn("Clone du proxy : Velocity 4.0.0 build 5 installé", out)
         # Le proxy d'origine est intact
         self.assertEqual(sorted(f for f in os.listdir(px) if f.endswith(".jar")),
                          ["velocity-3.4.0-SNAPSHOT-400.jar"])
@@ -620,12 +620,53 @@ class OfflineTest(unittest.TestCase):
                 mock.patch.object(mm, "ask_yes_no", lambda q, d=True: True), redirect_stdout(io.StringIO()):
             log, info = mm.clone_and_update_proxy(proxy, FakeCrafty(), [], "26.3", "stamp")
         self.assertEqual(calls[:3], [("stop", "prx"), ("clone", "prx"), ("start_server", "prx")])
-        self.assertIn(("patch", "clone-uuid", {"server_name": "proxyfifi - MC 26.3"}), calls)
-        self.assertIn(("patch", "clone-uuid", {"executable": "velocity-4.0.0-5.jar",
-                                               "execution_command": "java -jar velocity-4.0.0-5.jar"}), calls)
+        # Seul le renommage est envoyé à Crafty : le jar garde le nom de la commande de lancement
+        self.assertEqual([c for c in calls if c[0] == "patch"],
+                         [("patch", "clone-uuid", {"server_name": "proxyfifi - MC 26.3"})])
         self.assertEqual(info, {"name": "proxyfifi - MC 26.3", "dir": clone_dir, "id": "clone-uuid"})
-        self.assertTrue(os.path.exists(os.path.join(px, "velocity-3.4.0-SNAPSHOT-400.jar")))
-        self.assertTrue(os.path.exists(os.path.join(clone_dir, "velocity-4.0.0-5.jar")))
+        self.assertNotEqual(read(os.path.join(px, "velocity-3.4.0-SNAPSHOT-400.jar")), b"new-velocity")
+        self.assertEqual(read(os.path.join(clone_dir, "velocity-3.4.0-SNAPSHOT-400.jar")), b"new-velocity")
+        old = [f for f in os.listdir(clone_dir) if f.startswith("anciens_fichiers_")][0]
+        self.assertEqual(os.listdir(os.path.join(clone_dir, old)), ["velocity-3.4.0-SNAPSHOT-400.jar"])
+        self.assertIn(("ok", "Clone du proxy : Velocity 4.0.0 build 5 installé sous le nom "
+                             "velocity-3.4.0-SNAPSHOT-400.jar (celui de la commande de lancement, "
+                             "ancien mis de côté)"), log)
+
+    def test_launch_jar_name(self):
+        self.assertEqual(mm.launch_jar_name("java -Xms1024M -Xmx2048M -jar fabric-server-launch.jar nogui"),
+                         "fabric-server-launch.jar")
+        self.assertEqual(mm.launch_jar_name('java -jar "mon serveur.jar"'), "mon serveur.jar")
+        self.assertIsNone(mm.launch_jar_name("./start.sh"))
+
+    def test_fabric_launcher_keeps_crafty_name(self):
+        new_dir = os.path.join(self.tmp, "clone")
+        backup = os.path.join(new_dir, "retires")
+        os.makedirs(backup)
+        with open(os.path.join(new_dir, "fabric-server-launch.jar"), "wb") as f:
+            f.write(b"ancien-lanceur")
+        with open(os.path.join(new_dir, "server-1.21.1.jar"), "wb") as f:
+            f.write(b"vanilla-1.21.1")
+        with open(os.path.join(new_dir, "fabric-server-launcher.properties"), "w") as f:
+            f.write("#Fabric\nserverJar=server-1.21.1.jar\n")
+        patches = []
+
+        class FakeCrafty(object):
+            def server(self, sid):
+                return {"executable": "fabric-server-launch.jar",
+                        "execution_command": "java -Xms1024M -Xmx2048M -jar fabric-server-launch.jar nogui"}
+
+            def patch(self, sid, fields):
+                patches.append(fields)
+        with mock.patch.object(mm, "http_request", self.apis), \
+                mock.patch.object(mm, "download_file", self.apis.download):
+            log = mm.update_server_jar("fabric", "1.21.3", new_dir, backup, FakeCrafty(), "id", current="1.21.1")
+        self.assertEqual(patches, [])                                  # rien à changer dans Crafty
+        self.assertEqual(read(os.path.join(new_dir, "fabric-server-launch.jar")), b"fabric-launcher")
+        self.assertEqual(sorted(os.listdir(backup)), ["fabric-server-launch.jar", "server-1.21.1.jar"])
+        with open(os.path.join(new_dir, "fabric-server-launcher.properties")) as f:
+            self.assertIn("serverJar=server-1.21.3.jar", f.read())
+        self.assertIn(("ok", "fabric-server-launcher.properties : serverJar=server-1.21.1.jar -> "
+                             "server-1.21.3.jar"), log)
 
     def run_with_inputs(self, inputs, *extra):
         """Lance le script SANS -y, en fournissant les réponses tapées au clavier."""
