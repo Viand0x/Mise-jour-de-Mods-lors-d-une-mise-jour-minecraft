@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import mc_mod_migrator as mm  # noqa: E402
 
 SODIUM, LITHIUM, OLDMOD, FABRIC_API = "AANobbMI", "gvQqBUqZ", "OLDMOD01", "P7dR8mSH"
+VIAVERSION = "P1OZGk5p"
 
 
 def make_jar(path, fabric_meta=None, extra=None):
@@ -72,6 +73,9 @@ class FakeApis(object):
             return [self.version(OLDMOD, "3.0-beta", b"old-beta", ["1.21.4"], "beta", "2026-03-01"),
                     self.version(OLDMOD, "2.0", b"old-new", ["1.21.3"], date="2026-02-01"),
                     self.version(OLDMOD, "1.0", self.jars["oldmod"], ["1.21.1"], date="2025-01-01")]
+        if pid == VIAVERSION:
+            return [self.version(VIAVERSION, "5.2.0", b"via-new", ["1.21.3", "1.21.4"], date="2026-02-01"),
+                    self.version(VIAVERSION, "5.0.0", self.jars["viaversion"], ["1.21.1"], date="2025-01-01")]
         if pid == FABRIC_API:
             return [self.version(FABRIC_API, "0.110.0", b"fabric-api", ["1.21.3", "1.21.4"])]
         raise AssertionError("projet inattendu %s" % pid)
@@ -84,18 +88,34 @@ class FakeApis(object):
                 {"id": "1.21.3", "type": "release", "releaseTime": "2024-10-23"},
                 {"id": "1.21.1", "type": "release", "releaseTime": "2024-08-08"},
             ]}
+        if url == mm.PAPER_FILL_VELOCITY:
+            return {"versions": {"3.0.0": ["3.3.0-SNAPSHOT", "3.4.0-SNAPSHOT"]}}
+        if url == mm.PAPER_FILL_VELOCITY + "/versions/3.4.0-SNAPSHOT/builds":
+            def b(n, time):
+                name = "velocity-3.4.0-SNAPSHOT-%d.jar" % n
+                url = "https://fill.example/" + name
+                self.new_content[url] = b"velocity-%d" % n
+                return {"id": n, "time": time + "T10:00:00Z", "channel": "ALPHA", "downloads": {
+                    "server:default": {"name": name, "url": url, "checksums": {"sha256": "x"}}}}
+            return [b(400, "2024-06-01"), b(450, "2025-01-10")]
         if url.endswith("/version_files"):
-            return {self.h["sodium"]: {"project_id": SODIUM, "version_number": "1.0",
+            found = {}
+            if "viaversion" in self.h:
+                found[self.h["viaversion"]] = {"project_id": VIAVERSION, "version_number": "5.0.0",
+                                               "game_versions": ["1.21.1"]}
+            found.update({self.h["sodium"]: {"project_id": SODIUM, "version_number": "1.0",
                                        "game_versions": ["1.21", "1.21.1"]},
                     self.h["lithium"]: {"project_id": LITHIUM, "version_number": "1.0",
                                         "game_versions": ["1.21.1", "1.21.3", "1.21.4"]},
                     self.h["oldmod"]: {"project_id": OLDMOD, "version_number": "1.0",
-                                       "game_versions": ["1.21", "1.21.1"]}}
+                                       "game_versions": ["1.21", "1.21.1"]}})
+            return {h: v for h, v in found.items() if h in payload["hashes"]}
         if "/projects?ids=" in url:
             return [{"id": SODIUM, "title": "Sodium", "server_side": "unsupported"},
                     {"id": LITHIUM, "title": "Lithium", "server_side": "optional"},
                     {"id": OLDMOD, "title": "Old Mod", "server_side": "required"},
-                    {"id": FABRIC_API, "title": "Fabric API", "server_side": "required"}]
+                    {"id": FABRIC_API, "title": "Fabric API", "server_side": "required"},
+                    {"id": VIAVERSION, "title": "ViaVersion", "server_side": "required"}]
         if "/project/" in url and "/version?" in url:
             return self.project_versions(url.split("/project/")[1].split("/")[0])
         if "/versions/loader/1.21." in url:
@@ -120,6 +140,8 @@ class OfflineTest(unittest.TestCase):
             f.write("[Server thread/INFO]: Starting minecraft server version 1.21.1\n")
         with open(os.path.join(self.srv, "fabric-server-launcher.properties"), "w") as f:
             f.write("serverJar=server.jar\n")
+        with open(os.path.join(self.srv, "server.properties"), "w") as f:
+            f.write("motd=test\nserver-port=25566\n")
         make_jar(os.path.join(self.srv, "server.jar"), extra={"version.json": '{"id": "1.21.1"}'})
         make_jar(os.path.join(self.srv, "fabric-server-mc.1.21.1-loader.0.16.0-launcher.1.0.1.jar"))
         jars = {}
@@ -129,6 +151,22 @@ class OfflineTest(unittest.TestCase):
                          "depends": {"minecraft": "~1.21.1"}})
             jars[name] = read(p)
         self.apis = FakeApis(jars)
+
+    def make_proxy(self, port=25566):
+        px = os.path.join(self.tmp, "proxy")
+        os.makedirs(os.path.join(px, "logs"))
+        os.makedirs(os.path.join(px, "plugins"))
+        with open(os.path.join(px, "velocity.toml"), "w") as f:
+            f.write('bind = "0.0.0.0:25577"\n[servers]\nlobby = "127.0.0.1:25570"\n'
+                    'survie = "127.0.0.1:%d"\ntry = ["lobby"]\n[forced-hosts]\n' % port)
+        with open(os.path.join(px, "logs", "latest.log"), "w") as f:
+            f.write("[INFO]: Booting up Velocity 3.4.0-SNAPSHOT (git-1a2b3c4d-b400)...\n")
+        make_jar(os.path.join(px, "velocity-3.4.0-SNAPSHOT-400.jar"))
+        via = os.path.join(px, "plugins", "ViaVersion-5.0.0.jar")
+        make_jar(via, extra={"velocity-plugin.json": '{"id": "viaversion", "name": "ViaVersion", "version": "5.0.0"}'})
+        self.apis.jars["viaversion"] = read(via)
+        self.apis.h["viaversion"] = hashlib.sha1(read(via)).hexdigest()
+        return px
 
     def tearDown(self):
         shutil.rmtree(self.tmp)
@@ -235,6 +273,48 @@ class OfflineTest(unittest.TestCase):
         with mock.patch.object(mm, "ASSUME_YES", True), redirect_stdout(io.StringIO()):
             with self.assertRaises(SystemExit):
                 mm.choose("Serveur", ["a", "b"])
+
+    def test_proxy_analysis(self):
+        px = self.make_proxy()
+        code, out = self.run_main("--target", "1.21.4", "--analyse-only", "--proxy-dir", px)
+        self.assertEqual(code, 0, out)
+        self.assertIn("Ce serveur y est déclaré sous : survie (port 25566)", out)
+        self.assertIn("Velocity en place : 3.4.0-SNAPSHOT, build 400 (du 2024-06-01)", out)
+        self.assertIn("ANTÉRIEUR à la sortie de 1.21.4", out)
+        self.assertIn("Dernier build disponible : 3.4.0-SNAPSHOT build 450", out)
+        self.assertIn("[MAJ] ViaVersion", out)
+        self.assertIn("[OK] Espace suffisant.", out)
+        self.assertTrue(os.path.exists(os.path.join(px, "velocity-3.4.0-SNAPSHOT-400.jar")))
+
+    def test_proxy_other_port(self):
+        px = self.make_proxy(port=30000)
+        code, out = self.run_main("--target", "1.21.4", "--analyse-only", "--proxy-dir", px)
+        self.assertIn("aucun ne déclare le port 25566", out)
+
+    def test_proxy_update_then_migration(self):
+        px = self.make_proxy()
+        code, out = self.run_main("--target", "1.21.3", "--proxy-dir", px, answers=lambda q, d=True: True)
+        self.assertEqual(code, 0, out)
+        self.assertIn("Velocity mis à jour : velocity-3.4.0-SNAPSHOT-450.jar", out)
+        files = os.listdir(px)
+        self.assertIn("velocity-3.4.0-SNAPSHOT-450.jar", files)
+        self.assertNotIn("velocity-3.4.0-SNAPSHOT-400.jar", files)
+        backup = [f for f in files if f.startswith("maj_proxy_")][0]
+        self.assertEqual(sorted(os.listdir(os.path.join(px, backup))), ["ViaVersion-5.0.0.jar",
+                                                                         "velocity-3.4.0-SNAPSHOT-400.jar"])
+        self.assertEqual(os.listdir(os.path.join(px, "plugins")), ["P1OZGk5p-5.2.0.jar"])
+        # La migration du serveur a bien eu lieu après
+        self.assertIn("OLDMOD01-2.0.jar", self.new_mods("1.21.3"))
+        self.assertIn("L'entrée 'survie' du proxy proxy n'a pas à changer", out)
+
+    def test_disk_insufficient(self):
+        usage = shutil.disk_usage(self.tmp)._replace(free=1024)
+        with mock.patch.object(mm.shutil, "disk_usage", return_value=usage):
+            code, out = self.run_main("--target", "1.21.3",
+                                      answers=lambda q, d=True: "Espace disque" not in q)
+        self.assertIn("Espace insuffisant", out)
+        self.assertIn("Abandon", out)
+        self.assertFalse(os.path.exists(self.srv + "_1.21.3"))
 
     def test_map_path(self):
         self.assertEqual(mm.map_path("/crafty/servers/abc", [("/crafty/servers", "/opt/c/servers")]),
