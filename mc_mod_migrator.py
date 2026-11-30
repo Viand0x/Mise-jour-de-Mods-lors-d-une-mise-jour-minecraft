@@ -112,17 +112,23 @@ def ask_yes_no(question, default=True):
             return False
 
 
-def choose(question, options, default_index=0):
-    """options : liste de libellés. Renvoie l'index choisi."""
+def choose(question, options, default_index=None):
+    """options : liste de libellés. Renvoie l'index choisi.
+
+    Sans default_index, la saisie d'un numéro est obligatoire.
+    """
     for i, label in enumerate(options, 1):
         say("  %2d) %s" % (i, label))
+    if ASSUME_YES and default_index is None:
+        die("'%s' : choix obligatoire, impossible à deviner avec --yes "
+            "(utilise l'option correspondante, ex. --crafty-server)." % question)
     while True:
-        rep = ask(question, str(default_index + 1))
+        rep = ask(question, str(default_index + 1) if default_index is not None else None)
         if rep and rep.isdigit() and 1 <= int(rep) <= len(options):
             return int(rep) - 1
         if ASSUME_YES:
             return default_index
-        warn("Choix invalide.")
+        warn("Choix invalide : entre un numéro entre 1 et %d." % len(options))
 
 
 def short(text, width):
@@ -641,20 +647,23 @@ def curseforge_latest_for(mod_id, loader, target, key, web_url=None):
 # --------------------------------------------------------------------------- #
 
 def survey_versions(mods, mrv, candidates):
-    """Pour chaque version candidate : {version: (nb stables, nb bêta/alpha seulement)}."""
+    """Pour chaque version candidate, les mods (Modrinth) classés en :
+    'stable' (noms), 'unstable' ((nom, type) : seulement bêta/alpha), 'absent' (noms)."""
     mr = [m for m in mods if m.source == "modrinth"]
-    result = {v: [0, 0] for v in candidates}
+    result = {v: {"stable": [], "unstable": [], "absent": []} for v in candidates}
     for m in mr:
         try:
             for v in candidates:
                 stable, latest = mrv.for_target(m.project_id, v)
                 if stable:
-                    result[v][0] += 1
+                    result[v]["stable"].append(m.display_name)
                 elif latest:
-                    result[v][1] += 1
+                    result[v]["unstable"].append((m.display_name, latest.get("version_type", "beta")))
+                else:
+                    result[v]["absent"].append(m.display_name)
         except Exception as e:
             warn("Versions de %s indisponibles : %s" % (m.display_name, e))
-    return {v: tuple(c) for v, c in result.items()}, len(mr)
+    return result, len(mr)
 
 
 def is_unstable(new):
@@ -1267,20 +1276,29 @@ def main(argv=None):
             say("Récupération des versions des mods sur Modrinth…")
             scores, total = survey_versions(mods, mrv, shown[: args.survey])
         labels = []
+        pad = "\n" + " " * 17
         for v in shown:
             s = scores.get(v)
             if s is None:
                 labels.append(v)
-            else:
-                labels.append("%-10s %2d stables, %2d bêta/alpha seulement, %2d absents  (sur %d)"
-                              % (v, s[0], s[1], total - s[0] - s[1], total))
+                continue
+            label = "%-10s %2d stables, %2d bêta/alpha seulement, %2d absents  (sur %d)" % (
+                v, len(s["stable"]), len(s["unstable"]), len(s["absent"]), total)
+            if s["unstable"]:
+                label += pad + "bêta/alpha : " + ", ".join(
+                    n if t == "beta" else "%s (%s)" % (n, t) for n, t in s["unstable"])
+            if s["absent"]:
+                label += pad + "absents    : " + ", ".join(s["absent"])
+            labels.append(label)
         say("Versions plus récentes que %s (mods identifiés sur Modrinth) :" % current)
         default = 0
         if scores:
             # La plus récente parmi celles qui couvrent le plus de mods, en privilégiant les stables
-            best = max((s[0] + s[1], s[0]) for s in scores.values())
-            default = next(i for i, v in enumerate(shown)
-                           if v in scores and (scores[v][0] + scores[v][1], scores[v][0]) == best)
+            def key(v):
+                s = scores[v]
+                return (len(s["stable"]) + len(s["unstable"]), len(s["stable"]))
+            best = max(key(v) for v in scores)
+            default = next(i for i, v in enumerate(shown) if v in scores and key(v) == best)
         target = shown[choose("Version visée", labels, default)]
     elif target not in ids:
         warn("'%s' n'est pas dans la liste officielle, on continue quand même." % target)

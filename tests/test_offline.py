@@ -163,6 +163,7 @@ class OfflineTest(unittest.TestCase):
         code, out = self.run_main("--analyse-only")
         self.assertIn("1.21.4      2 stables,  1 bêta/alpha seulement,  0 absents  (sur 3)", out)
         self.assertIn("1.21.3      3 stables,  0 bêta/alpha seulement,  0 absents  (sur 3)", out)
+        self.assertIn("bêta/alpha : Old Mod\n", out)   # le mod en bêta est nommé
         self.assertNotIn("24w46a", out)
         # Même couverture (3/3) : on privilégie la version où tout est stable
         self.assertIn("Migration envisagée : fabric 1.21.1 -> 1.21.3", out)
@@ -226,6 +227,14 @@ class OfflineTest(unittest.TestCase):
         # Le serveur d'origine est intact
         self.assertEqual(len(os.listdir(os.path.join(self.srv, "mods"))), 4)
         self.assertTrue(os.path.exists(os.path.join(self.srv, "server.jar")))
+
+    def test_choose_is_mandatory_without_default(self):
+        with mock.patch.object(mm, "ASSUME_YES", False), \
+                mock.patch("builtins.input", side_effect=["", "9", "2"]), redirect_stdout(io.StringIO()):
+            self.assertEqual(mm.choose("Serveur", ["a", "b", "c"]), 1)
+        with mock.patch.object(mm, "ASSUME_YES", True), redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                mm.choose("Serveur", ["a", "b"])
 
     def test_map_path(self):
         self.assertEqual(mm.map_path("/crafty/servers/abc", [("/crafty/servers", "/opt/c/servers")]),
