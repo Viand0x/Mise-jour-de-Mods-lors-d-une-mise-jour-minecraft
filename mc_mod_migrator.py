@@ -982,6 +982,7 @@ class Proxy(object):
         self.candidates = []             # builds plus récents évalués (dicts, avec "supported" et "local")
         self.api_ok = False              # l'API PaperMC a répondu
         self.plugin_mrv = None
+        self.jar_sha256 = None
         self.latest = None         # build choisi pour la mise à jour (un des candidats)
         self.update_available = False
 
@@ -1011,28 +1012,72 @@ def parse_velocity_servers(text):
     return servers
 
 
-def load_proxy(name, path, crafty_id=None):
+VELOCITY_BOOT_RE = re.compile(r"Booting up Velocity (\d[\w.\-+]*?)(?:\.{3})?(?: \(git-[0-9a-f]+-b(\d+)\))?(?:\.{3})?\s*$",
+                              re.M)
+
+
+def _cmdline_of(pid):
+    try:
+        with open("/proc/%s/cmdline" % pid, "rb") as f:
+            return " ".join(a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a)
+    except OSError:
+        return None
+
+
+def velocity_jar_version(jar_path):
+    """(version, build) lus dans le manifeste du jar Velocity (Implementation-Version)."""
+    try:
+        with zipfile.ZipFile(jar_path) as z:
+            mf = z.read("META-INF/MANIFEST.MF").decode("utf-8", "replace")
+    except (KeyError, zipfile.BadZipFile, OSError):
+        return None, None
+    m = re.search(r"^Implementation-Version:\s*([^\s(]+)(?:\s*\(git-[0-9a-f]+-b(\d+)\))?", mf, re.M)
+    if not m:
+        return None, None
+    return m.group(1), (int(m.group(2)) if m.group(2) else None)
+
+
+def _sha256_of(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def load_proxy(name, path, crafty_id=None, command=None):
     toml = os.path.join(path, "velocity.toml")
     if not os.path.isfile(toml):
         return None
     px = Proxy(name, path, crafty_id)
     with open(toml, encoding="utf-8", errors="replace") as f:
         px.servers = parse_velocity_servers(f.read())
-    log = os.path.join(path, "logs", "latest.log")
-    if os.path.isfile(log):
-        with open(log, encoding="utf-8", errors="replace") as f:
-            m = re.search(r"Booting up Velocity (\S+) \(git-[0-9a-f]+-b(\d+)\)", f.read(100000))
-        if m:
-            px.version, px.build = m.group(1), int(m.group(2))
-    for e in sorted(os.listdir(path)):
-        m = re.match(r"velocity-(.+)-(\d+)\.jar$", e, re.I)
-        if m:
-            px.jar = e
-            if not px.version:
-                px.version, px.build = m.group(1), int(m.group(2))
+    jars = [e for e in os.listdir(path) if e.lower().endswith(".jar") and os.path.isfile(os.path.join(path, e))]
+    # 1. Le jar réellement lancé : commande Crafty, sinon processus en cours, sinon le plus récent
+    for cmd in (command, _cmdline_of(find_pid_by_cwd(path)) if not command else None):
+        j = launch_jar_name(cmd) if cmd else None
+        if j and os.path.isfile(os.path.join(path, j)):
+            px.jar = j
+            break
     if not px.jar:
-        px.jar = next((e for e in sorted(os.listdir(path))
-                       if e.lower().startswith("velocity") and e.lower().endswith(".jar")), None)
+        velo = [e for e in jars if e.lower().startswith("velocity")]
+        if velo:
+            px.jar = max(velo, key=lambda e: os.path.getmtime(os.path.join(path, e)))
+    # 2. Sa version : manifeste du jar, sinon log, sinon nom du fichier
+    if px.jar:
+        px.version, px.build = velocity_jar_version(os.path.join(path, px.jar))
+    if not px.version:
+        log = os.path.join(path, "logs", "latest.log")
+        if os.path.isfile(log):
+            with open(log, encoding="utf-8", errors="replace") as f:
+                found = VELOCITY_BOOT_RE.findall(f.read(200000))
+            if found:
+                px.version, b = found[-1]
+                px.build = int(b) if b else None
+    if not px.version and px.jar:
+        m = re.match(r"velocity-(.+?)(?:-(\d+))?\.jar$", px.jar, re.I)
+        if m:
+            px.version, px.build = m.group(1), (int(m.group(2)) if m.group(2) else None)
     return px
 
 
@@ -1261,7 +1306,15 @@ def find_proxies(crafty, mappings, proxy_dirs):
     out = []
     if crafty:
         for s, d in crafty_server_dirs(crafty, mappings):
-            px = load_proxy(s.get("server_name"), d, s.get("server_id"))
+            cmd = None
+            if os.path.isfile(os.path.join(d, "velocity.toml")):
+                cmd = s.get("execution_command")
+                if not cmd:
+                    try:
+                        cmd = (crafty.server(s["server_id"]) or {}).get("execution_command")
+                    except Exception:
+                        cmd = None   # repli : processus en cours, puis jar le plus récent
+            px = load_proxy(s.get("server_name"), d, s.get("server_id"), cmd)
             if px:
                 out.append(px)
     for d in proxy_dirs or []:
@@ -1394,6 +1447,8 @@ def velocity_candidates(px):
         for b in ([stable[-1]] if stable else []) + ([builds[-1]] if builds else []):
             if line == px.version and px.build is not None and b["build"] <= px.build:
                 continue
+            if px.jar_sha256 and b.get("sha256") == px.jar_sha256:
+                continue  # c'est exactement le jar déjà installé
             if not any(c["version"] == line and c["build"] == b["build"] for c in out):
                 out.append(dict(b, version=line))
     return out
@@ -1403,11 +1458,16 @@ def assess_proxy(px, tmpdir):
     """Versions de Minecraft acceptées par le Velocity en place et par les builds plus récents."""
     if px.jar:
         px.supported_installed = velocity_supported_versions(os.path.join(px.dir, px.jar))
+        try:
+            px.jar_sha256 = _sha256_of(os.path.join(px.dir, px.jar))
+        except OSError:
+            px.jar_sha256 = None
     try:
-        if px.version and px.build is not None:
+        if px.version:
             for b in velocity_builds(px.version):
-                if b["build"] == px.build:
-                    px.current_time = b["time"]
+                # build connu : on cherche sa date ; inconnu : on le reconnaît à son empreinte
+                if b["build"] == px.build or (px.build is None and px.jar_sha256 and b.get("sha256") == px.jar_sha256):
+                    px.build, px.current_time = b["build"], b["time"]
         px.candidates = velocity_candidates(px)
     except Exception as e:
         warn("API PaperMC injoignable ou inattendue (%s) : vérifie Velocity à la main sur "

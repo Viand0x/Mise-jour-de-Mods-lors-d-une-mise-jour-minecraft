@@ -33,10 +33,11 @@ def make_jar(path, fabric_meta=None, extra=None):
 
 
 def jar_bytes(files):
+    """Jar reproductible (dates fixes) : même contenu => mêmes octets => même empreinte."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as z:
         for name, content in files.items():
-            z.writestr(name, content)
+            z.writestr(zipfile.ZipInfo(name, date_time=(2020, 1, 1, 0, 0, 0)), content)
     return buf.getvalue()
 
 
@@ -48,8 +49,11 @@ def protocol_class(versions):
     return out
 
 
-def velocity_jar(versions):
-    return jar_bytes({mm.VELOCITY_PROTOCOL_CLASS: protocol_class(versions)})
+def velocity_jar(versions, impl=None):
+    files = {mm.VELOCITY_PROTOCOL_CLASS: protocol_class(versions)}
+    if impl:
+        files["META-INF/MANIFEST.MF"] = "Manifest-Version: 1.0\nImplementation-Version: %s\n" % impl
+    return jar_bytes(files)
 
 
 def read(path):
@@ -138,9 +142,11 @@ class FakeApis(object):
             def b(n, time, channel, supported):
                 name = "velocity-%s-%d.jar" % (version, n)
                 url = "https://fill.example/" + name
-                self.new_content[url] = velocity_jar(supported)
+                content = velocity_jar(supported, impl=version)   # comme Velocity 3.5 : sans « -bNNN »
+                self.new_content[url] = content
                 return {"id": n, "time": time + "T10:00:00Z", "channel": channel, "downloads": {
-                    "server:default": {"name": name, "url": url, "checksums": {"sha256": "x"}}}}
+                    "server:default": {"name": name, "url": url,
+                                       "checksums": {"sha256": hashlib.sha256(content).hexdigest()}}}}
             mc = ["1.21", "1.21.1", "1.21.2", "1.21.3"]
             return {
                 "3.3.0-SNAPSHOT": [b(300, "2024-01-01", "STABLE", ["1.20.4"])],
@@ -808,6 +814,49 @@ class OfflineTest(unittest.TestCase):
         with self.java_setup({21: "/jvm/21/bin/java", 25: "/jvm/25/bin/java"}):
             code, out = self.run_main("--target", "1.21.3", answers=lambda q, d=True: True)
         self.assertIn("Lance le clone avec Java 25 : /jvm/25/bin/java", out)
+
+    def test_velocity_boot_line(self):
+        old = "[INFO]: Booting up Velocity 3.4.0-SNAPSHOT (git-6d3f6a27-b521)..."
+        new = "[15:28:48 INFO]: Booting up Velocity 3.5.1..."
+        self.assertEqual(mm.VELOCITY_BOOT_RE.findall(old), [("3.4.0-SNAPSHOT", "521")])
+        self.assertEqual(mm.VELOCITY_BOOT_RE.findall(new), [("3.5.1", "")])
+
+    def make_updated_proxy(self):
+        """Proxy déjà migré : vieux jar 400 qui traîne, jar lancé au nom trompeur contenant 4.0.0 b5."""
+        px = self.make_proxy()
+        builds = self.apis(mm.PAPER_FILL_VELOCITY + "/versions/4.0.0/builds")
+        b5 = next(b for b in builds if b["id"] == 5)["downloads"]["server:default"]
+        with open(os.path.join(px, "velocity-3.4.0-SNAPSHOT.jar"), "wb") as f:
+            f.write(self.apis.new_content[b5["url"]])
+        with open(os.path.join(px, "logs", "latest.log"), "w") as f:
+            f.write("[15:28:48 INFO]: Booting up Velocity 4.0.0...\n")
+        return px
+
+    def test_launched_jar_from_crafty_command(self):
+        px = self.make_updated_proxy()
+        crafty = mock.Mock()
+        crafty.servers.return_value = [
+            {"server_id": "prx", "server_name": "proxy", "path": px,
+             "execution_command": "java -Xmx2G -jar velocity-3.4.0-SNAPSHOT.jar nogui"},
+            {"server_id": "srv", "server_name": "survie", "path": self.srv}]
+        crafty.stats.return_value = {"running": True}
+        out = io.StringIO()
+        with mock.patch.object(mm, "http_request", self.apis), \
+                mock.patch.object(mm, "download_file", self.apis.download), redirect_stdout(out):
+            px_obj = mm.check_proxy(crafty, [], [], self.srv, [], self.tmp, "srv", "survie")
+        out = out.getvalue()
+        self.assertEqual(px_obj.jar, "velocity-3.4.0-SNAPSHOT.jar")         # pas le vieux jar 400
+        self.assertIn("Velocity en place : 4.0.0, build 5 (du 2025-02-01)", out)  # build retrouvé par empreinte
+        self.assertIn("accepte Minecraft 1.21 à 1.21.3", out)
+        self.assertNotIn("4.0.0              build 5", out)                  # pas reproposé
+        self.assertEqual(mm.proxy_support(px_obj, "1.21.3"), "maj_plugins")  # Velocity OK, reste ViaVersion
+
+    def test_launched_jar_local_mode_newest(self):
+        px = self.make_updated_proxy()
+        old = os.path.join(px, "velocity-3.4.0-SNAPSHOT-400.jar")
+        os.utime(old, (1000000000, 1000000000))                          # le vieux jar est plus ancien
+        p = mm.load_proxy("proxy", px)
+        self.assertEqual((p.jar, p.version, p.build), ("velocity-3.4.0-SNAPSHOT.jar", "4.0.0", None))
 
     def test_launch_jar_name(self):
         self.assertEqual(mm.launch_jar_name("java -Xms1024M -Xmx2048M -jar fabric-server-launch.jar nogui"),
