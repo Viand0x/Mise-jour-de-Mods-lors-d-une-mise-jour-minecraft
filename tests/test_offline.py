@@ -181,13 +181,13 @@ class OfflineTest(unittest.TestCase):
             jars[name] = read(p)
         self.apis = FakeApis(jars)
 
-    def make_proxy(self, port=25566):
-        px = os.path.join(self.tmp, "proxy")
+    def make_proxy(self, port=25566, name="proxy", entry="survie"):
+        px = os.path.join(self.tmp, name)
         os.makedirs(os.path.join(px, "logs"))
         os.makedirs(os.path.join(px, "plugins"))
         with open(os.path.join(px, "velocity.toml"), "w") as f:
             f.write('bind = "0.0.0.0:25577"\n[servers]\nlobby = "127.0.0.1:25570"\n'
-                    'survie = "127.0.0.1:%d"\ntry = ["lobby"]\n[forced-hosts]\n' % port)
+                    '%s = "127.0.0.1:%d"\ntry = ["lobby"]\n[forced-hosts]\n' % (entry, port))
         with open(os.path.join(px, "logs", "latest.log"), "w") as f:
             f.write("[INFO]: Booting up Velocity 3.4.0-SNAPSHOT (git-1a2b3c4d-b400)...\n")
         with open(os.path.join(px, "velocity-3.4.0-SNAPSHOT-400.jar"), "wb") as f:
@@ -390,6 +390,65 @@ class OfflineTest(unittest.TestCase):
         # La migration du serveur a bien eu lieu après
         self.assertIn("OLDMOD01-2.0.jar", self.new_mods("1.21.3"))
         self.assertIn("L'entrée 'survie' du proxy proxy n'a pas à changer", out)
+
+    def run_with_inputs(self, inputs, *extra):
+        """Lance le script SANS -y, en fournissant les réponses tapées au clavier."""
+        it = iter(inputs)
+        out = io.StringIO()
+        with mock.patch.object(mm, "http_request", self.apis), \
+                mock.patch.object(mm, "download_file", self.apis.download), \
+                mock.patch("builtins.input", lambda prompt="": next(it)), redirect_stdout(out):
+            code = mm.main(["--server-dir", self.srv] + list(extra))
+        return code, out.getvalue()
+
+    def test_two_proxies_same_port_needs_choice(self):
+        p1 = self.make_proxy(name="proxyfifi", entry="famille")
+        p2 = self.make_proxy(name="proxyfifi2", entry="survie2")
+        # Réponses : loader OK, version OK, [Entrée vide refusée], choix 2 (proxyfifi2), version visée 2
+        code, out = self.run_with_inputs(["", "", "", "2", "2"], "--analyse-only",
+                                         "--proxy-dir", p1, "--proxy-dir", p2)
+        self.assertEqual(code, 0, out)
+        self.assertIn("proxyfifi : entrée « famille » (127.0.0.1:25566)", out)
+        self.assertIn("proxyfifi2 : entrée « survie2 » (127.0.0.1:25566)", out)
+        self.assertIn("Aucune : ce serveur ne passe par aucun de ces proxys", out)
+        self.assertIn("Choix invalide", out)          # pas de valeur par défaut
+        self.assertIn("Proxy : proxyfifi2", out)
+        self.assertIn("déclaré sous : survie2", out)
+
+    def test_proxy_choice_none(self):
+        p1 = self.make_proxy(name="proxyfifi", entry="famille")
+        p2 = self.make_proxy(name="proxyfifi2", entry="survie2")
+        code, out = self.run_with_inputs(["", "", "3", "2"], "--analyse-only",
+                                         "--proxy-dir", p1, "--proxy-dir", p2)
+        self.assertIn("vérification du proxy ignorée", out)
+        self.assertNotIn("Proxy : proxyfifi", out)
+
+    def test_shared_port_with_other_crafty_server(self):
+        px = self.make_proxy(name="proxyfifi", entry="famille")
+        famille = os.path.join(self.tmp, "famille")
+        os.makedirs(famille)
+        with open(os.path.join(famille, "server.properties"), "w") as f:
+            f.write("server-port=25566\n")
+
+        class FakeCrafty(object):
+            def servers(self):
+                return [{"server_id": "fab", "server_name": "Fabric 1.21.6", "path": self_srv},
+                        {"server_id": "fam", "server_name": "Java Famille", "path": famille},
+                        {"server_id": "prx", "server_name": "proxyfifi", "path": px}]
+        self_srv = self.srv
+        prompts = []
+        out = io.StringIO()
+        with mock.patch.object(mm, "http_request", self.apis), \
+                mock.patch.object(mm, "download_file", self.apis.download), \
+                mock.patch.object(mm, "ASSUME_YES", False), \
+                mock.patch("builtins.input", lambda prompt="": prompts.append(prompt) or "1"), \
+                redirect_stdout(out):
+            res = mm.check_proxy(FakeCrafty(), [], [], self.srv, [], self.tmp, "fab", "Fabric 1.21.6")
+        out = out.getvalue()
+        # Une seule entrée, mais le port est partagé : la question est quand même posée
+        self.assertIn("Le port 25566 est aussi utilisé par : Java Famille", out)
+        self.assertIn("Quelle entrée correspond à « Fabric 1.21.6 » ? : ", prompts)
+        self.assertEqual(res.entries, ["famille"])
 
     def test_disk_insufficient(self):
         usage = shutil.disk_usage(self.tmp)._replace(free=1024)

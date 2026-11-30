@@ -18,6 +18,8 @@
    demande s'il faut la prendre ou retirer le mod du clone.
 5. **Proxy Velocity** (vérifié **avant** le choix de la version visée) : le script retrouve le proxy
    qui déclare ce serveur dans son `velocity.toml` (parmi les serveurs Crafty, ou via `--proxy-dir`),
+   d'après son port. Si ce port est aussi utilisé par un autre serveur Crafty, ou si plusieurs entrées
+   correspondent, il demande quelle entrée désigne ce serveur (sans valeur par défaut).
    lit dans le jar en place la liste exacte des versions de Minecraft qu'il accepte (classe
    `ProtocolVersion`), puis fait de même pour quelques builds plus récents (API PaperMC),
    téléchargés dans un dossier temporaire : le dernier de la branche en place et, pour chaque

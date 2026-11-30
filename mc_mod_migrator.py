@@ -923,16 +923,24 @@ def load_proxy(name, path, crafty_id=None):
     return px
 
 
+def crafty_server_dirs(crafty, mappings):
+    """[(infos serveur, dossier local)] pour les serveurs Crafty accessibles depuis cette machine."""
+    out = []
+    for s in crafty.servers():
+        path = s.get("path") or (crafty.server(s["server_id"]) or {}).get("path") or ""
+        d = map_path(path, mappings)
+        if d and os.path.isdir(d):
+            out.append((s, d))
+    return out
+
+
 def find_proxies(crafty, mappings, proxy_dirs):
     out = []
     if crafty:
-        for s in crafty.servers():
-            path = s.get("path") or (crafty.server(s["server_id"]) or {}).get("path") or ""
-            d = map_path(path, mappings)
-            if d and os.path.isdir(d):
-                px = load_proxy(s.get("server_name"), d, s.get("server_id"))
-                if px:
-                    out.append(px)
+        for s, d in crafty_server_dirs(crafty, mappings):
+            px = load_proxy(s.get("server_name"), d, s.get("server_id"))
+            if px:
+                out.append(px)
     for d in proxy_dirs or []:
         px = load_proxy(os.path.basename(os.path.normpath(d)), os.path.abspath(d))
         if px:
@@ -1242,8 +1250,11 @@ def print_proxy_target(px, target, release_time):
     return st
 
 
-def check_proxy(crafty, mappings, proxy_dirs, server_dir, mods, tmpdir):
-    """Trouve le proxy Velocity qui sert ce serveur et lit ce qu'il supporte. Renvoie un Proxy ou None."""
+def check_proxy(crafty, mappings, proxy_dirs, server_dir, mods, tmpdir, self_id=None, self_name=None):
+    """Trouve le proxy Velocity qui sert ce serveur et lit ce qu'il supporte. Renvoie un Proxy ou None.
+
+    Le lien proxy -> serveur se fait par le port. Si ce port est partagé avec d'autres serveurs,
+    ou si plusieurs entrées correspondent, l'utilisateur doit désigner la bonne entrée."""
     port = server_port(server_dir)
     proxy_mods = [m.display_name for m in mods if (m.meta.get("id") or "").lower() in PROXY_MOD_IDS]
     say("Port du serveur : %s" % port)
@@ -1254,12 +1265,12 @@ def check_proxy(crafty, mappings, proxy_dirs, server_dir, mods, tmpdir):
     except Exception as e:
         warn("Recherche des proxys impossible : %s" % e)
         return None
-    matched = []
+    matches = []
     for px in proxies:
-        px.entries = [n for n, addr in px.servers.items() if addr.rsplit(":", 1)[-1] == str(port)]
-        if px.entries:
-            matched.append(px)
-    if not matched:
+        for name, addr in px.servers.items():
+            if addr.rsplit(":", 1)[-1] == str(port):
+                matches.append((px, name))
+    if not matches:
         if proxies:
             say("Proxy(s) Velocity trouvé(s) : %s, mais aucun ne déclare le port %s."
                 % (", ".join(p.name for p in proxies), port))
@@ -1269,11 +1280,32 @@ def check_proxy(crafty, mappings, proxy_dirs, server_dir, mods, tmpdir):
         else:
             say("Aucun proxy Velocity ne semble servir ce serveur.")
         return None
-    if len(matched) > 1:
-        say("Plusieurs proxys déclarent ce serveur :")
-        px = matched[choose("Proxy à vérifier", ["%s (%s)" % (p.name, p.dir) for p in matched])]
+    # Autres serveurs Crafty sur le même port : le port seul ne suffit plus à trancher
+    others = []
+    if crafty:
+        try:
+            for srv, d in crafty_server_dirs(crafty, mappings):
+                if (srv.get("server_id") != self_id and os.path.abspath(d) != os.path.abspath(server_dir)
+                        and not os.path.isfile(os.path.join(d, "velocity.toml")) and server_port(d) == port):
+                    others.append(srv.get("server_name"))
+        except Exception as e:
+            warn("Vérification des ports des autres serveurs impossible : %s" % e)
+    if others:
+        warn("Le port %s est aussi utilisé par : %s. Le port seul ne permet pas de savoir quelle entrée "
+             "du proxy désigne ce serveur." % (port, ", ".join(others)))
+    if len(matches) == 1 and not others:
+        px, entry = matches[0]
     else:
-        px = matched[0]
+        say("Entrées de proxy qui pointent vers le port %s :" % port)
+        options = ["%s : entrée « %s » (%s)" % (px.name, name, px.servers[name]) for px, name in matches]
+        options.append("Aucune : ce serveur ne passe par aucun de ces proxys")
+        idx = choose("Quelle entrée correspond à « %s » ?" % (self_name or os.path.basename(server_dir)),
+                     options)
+        if idx == len(matches):
+            say("Pas de proxy pour ce serveur : vérification du proxy ignorée.")
+            return None
+        px, entry = matches[idx]
+    px.entries = [entry]
     say("Vérification de Velocity (version en place et dernier build)…")
     assess_proxy(px, tmpdir)
     print_proxy(px, port)
@@ -1824,7 +1856,8 @@ def main(argv=None):
     if args.no_proxy:
         say("Vérification du proxy désactivée (--no-proxy).")
     else:
-        proxy = check_proxy(crafty, mappings, args.proxy_dir, server_dir, mods, tmpdir)
+        proxy = check_proxy(crafty, mappings, args.proxy_dir, server_dir, mods, tmpdir,
+                            (server_info or {}).get("server_id"), (server_info or {}).get("server_name"))
 
     # ------------------------------------------------------------ version cible
     title("4. Version Minecraft visée")
