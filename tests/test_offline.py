@@ -370,7 +370,7 @@ class OfflineTest(unittest.TestCase):
         code, out = self.run_main("--target", "1.21.4", "--analyse-only", "--proxy-dir", px)
         self.assertIn("aucun ne déclare le port 25566", out)
 
-    def test_proxy_update_then_migration(self):
+    def test_proxy_clone_then_migration(self):
         px = self.make_proxy()
         code, out = self.run_main("--target", "1.21.3", "--proxy-dir", px, answers=lambda q, d=True: True)
         self.assertEqual(code, 0, out)
@@ -379,17 +379,83 @@ class OfflineTest(unittest.TestCase):
         self.assertIn("3.4.0-SNAPSHOT build 450", out)
         self.assertIn("3) 4.1.0-SNAPSHOT build 20", out)  # snapshots proposés, mais après
         self.assertIn("Changement de version MAJEURE de Velocity (3 -> 4)", out)
-        self.assertIn("Velocity mis à jour : velocity-4.0.0-5.jar", out)
-        files = os.listdir(px)
-        self.assertIn("velocity-4.0.0-5.jar", files)
-        self.assertNotIn("velocity-3.4.0-SNAPSHOT-400.jar", files)
-        backup = [f for f in files if f.startswith("maj_proxy_")][0]
-        self.assertEqual(sorted(os.listdir(os.path.join(px, backup))), ["ViaVersion-5.0.0.jar",
-                                                                         "velocity-3.4.0-SNAPSHOT-400.jar"])
-        self.assertEqual(os.listdir(os.path.join(px, "plugins")), ["P1OZGk5p-5.2.0.jar"])
+        self.assertIn("Velocity du clone : velocity-4.0.0-5.jar", out)
+        # Le proxy d'origine est intact
+        self.assertEqual(sorted(f for f in os.listdir(px) if f.endswith(".jar")),
+                         ["velocity-3.4.0-SNAPSHOT-400.jar"])
+        self.assertEqual(os.listdir(os.path.join(px, "plugins")), ["ViaVersion-5.0.0.jar"])
+        # Le clone est à jour
+        clone = px + "_1.21.3"
+        self.assertEqual(sorted(f for f in os.listdir(clone) if f.endswith(".jar")), ["velocity-4.0.0-5.jar"])
+        self.assertEqual(os.listdir(os.path.join(clone, "plugins")), ["P1OZGk5p-5.2.0.jar"])
+        old = [f for f in os.listdir(clone) if f.startswith("anciens_fichiers_")][0]
+        self.assertEqual(sorted(os.listdir(os.path.join(clone, old))),
+                         ["ViaVersion-5.0.0.jar", "velocity-3.4.0-SNAPSHOT-400.jar"])
         # La migration du serveur a bien eu lieu après
         self.assertIn("OLDMOD01-2.0.jar", self.new_mods("1.21.3"))
-        self.assertIn("L'entrée 'survie' du proxy proxy n'a pas à changer", out)
+        self.assertIn("puis démarre le proxy « proxy_1.21.3 » et le clone du serveur", out)
+        self.assertIn("Retour arrière", out)
+
+    def test_running_proxy_is_default(self):
+        p1 = self.make_proxy(name="proxyfifi", entry="famille")
+        p2 = self.make_proxy(name="proxyfifi2", entry="famille")
+        with mock.patch.object(mm, "is_dir_running", lambda d: d == p1):
+            # Réponses : loader OK, version OK, Entrée (= proxy en service), version visée 2
+            code, out = self.run_with_inputs(["", "", "", "2"], "--analyse-only",
+                                             "--proxy-dir", p1, "--proxy-dir", p2)
+        self.assertIn("1) proxyfifi (en service) : entrée « famille »", out)
+        self.assertIn("2) proxyfifi2 (arrêté) : entrée « famille »", out)
+        self.assertIn("Proxy en service détecté : proxyfifi", out)
+        self.assertIn("Proxy : proxyfifi  (", out)
+
+    def test_proxy_clone_via_crafty(self):
+        px = self.make_proxy(name="proxyfifi", entry="famille")
+        proxy = mm.load_proxy("proxyfifi", px, "prx")
+        proxy.plugins = []
+        proxy.latest = {"name": "velocity-4.0.0-5.jar", "url": "https://fill.example/velocity-4.0.0-5.jar",
+                        "sha256": "x", "version": "4.0.0", "build": 5}
+        self.apis.new_content[proxy.latest["url"]] = b"new-velocity"
+        clone_dir = os.path.join(self.tmp, "clone-uuid")
+        calls = []
+
+        class FakeCrafty(object):
+            running = True
+
+            def stats(self, sid):
+                return {"running": self.running}
+
+            def stop_and_wait(self, sid):
+                calls.append(("stop", sid))
+                self.running = False
+                return True
+
+            def clone(self, sid):
+                calls.append(("clone", sid))
+                assert not self.running, "Crafty refuse de cloner un serveur allumé"
+                shutil.copytree(px, clone_dir)
+                return "clone-uuid"
+
+            def action(self, sid, action):
+                calls.append((action, sid))
+
+            def server(self, sid):
+                return {"path": clone_dir, "server_name": "proxyfifi (Copy)",
+                        "executable": "velocity-3.4.0-SNAPSHOT-400.jar",
+                        "execution_command": "java -jar velocity-3.4.0-SNAPSHOT-400.jar"}
+
+            def patch(self, sid, fields):
+                calls.append(("patch", sid, fields))
+
+        with mock.patch.object(mm, "download_file", self.apis.download), \
+                mock.patch.object(mm, "ask_yes_no", lambda q, d=True: True), redirect_stdout(io.StringIO()):
+            log, info = mm.clone_and_update_proxy(proxy, FakeCrafty(), [], "26.3", "stamp")
+        self.assertEqual(calls[:3], [("stop", "prx"), ("clone", "prx"), ("start_server", "prx")])
+        self.assertIn(("patch", "clone-uuid", {"server_name": "proxyfifi - MC 26.3"}), calls)
+        self.assertIn(("patch", "clone-uuid", {"executable": "velocity-4.0.0-5.jar",
+                                               "execution_command": "java -jar velocity-4.0.0-5.jar"}), calls)
+        self.assertEqual(info, {"name": "proxyfifi - MC 26.3", "dir": clone_dir, "id": "clone-uuid"})
+        self.assertTrue(os.path.exists(os.path.join(px, "velocity-3.4.0-SNAPSHOT-400.jar")))
+        self.assertTrue(os.path.exists(os.path.join(clone_dir, "velocity-4.0.0-5.jar")))
 
     def run_with_inputs(self, inputs, *extra):
         """Lance le script SANS -y, en fournissant les réponses tapées au clavier."""

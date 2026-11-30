@@ -923,6 +923,38 @@ def load_proxy(name, path, crafty_id=None):
     return px
 
 
+def is_dir_running(d):
+    """Linux : un processus tourne-t-il avec ce dossier comme répertoire courant ?
+    True / False, ou None si on ne peut pas le savoir (pas de /proc, droits insuffisants)."""
+    if not os.path.isdir("/proc"):
+        return None
+    d = os.path.realpath(d)
+    denied = False
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            if os.path.realpath(os.readlink("/proc/%s/cwd" % pid)) == d:
+                return True
+        except PermissionError:
+            denied = True
+        except OSError:
+            continue
+    return None if denied else False
+
+
+def server_running(crafty, sid, d):
+    if crafty and sid:
+        try:
+            return bool(crafty.stats(sid).get("running"))
+        except Exception:
+            pass
+    return is_dir_running(d)
+
+
+RUNNING_LABEL = {True: " (en service)", False: " (arrêté)", None: ""}
+
+
 def crafty_server_dirs(crafty, mappings):
     """[(infos serveur, dossier local)] pour les serveurs Crafty accessibles depuis cette machine."""
     out = []
@@ -1287,7 +1319,8 @@ def check_proxy(crafty, mappings, proxy_dirs, server_dir, mods, tmpdir, self_id=
             for srv, d in crafty_server_dirs(crafty, mappings):
                 if (srv.get("server_id") != self_id and os.path.abspath(d) != os.path.abspath(server_dir)
                         and not os.path.isfile(os.path.join(d, "velocity.toml")) and server_port(d) == port):
-                    others.append(srv.get("server_name"))
+                    others.append("%s%s" % (srv.get("server_name"), RUNNING_LABEL[
+                        server_running(crafty, srv.get("server_id"), d)]))
         except Exception as e:
             warn("Vérification des ports des autres serveurs impossible : %s" % e)
     if others:
@@ -1297,10 +1330,20 @@ def check_proxy(crafty, mappings, proxy_dirs, server_dir, mods, tmpdir, self_id=
         px, entry = matches[0]
     else:
         say("Entrées de proxy qui pointent vers le port %s :" % port)
-        options = ["%s : entrée « %s » (%s)" % (px.name, name, px.servers[name]) for px, name in matches]
+        running = {}
+        for px, _name in matches:
+            if px.dir not in running:
+                running[px.dir] = server_running(crafty, px.crafty_id, px.dir)
+        options = ["%s%s : entrée « %s » (%s)" % (px.name, RUNNING_LABEL[running[px.dir]], name,
+                                                  px.servers[name]) for px, name in matches]
         options.append("Aucune : ce serveur ne passe par aucun de ces proxys")
+        # Par défaut : l'entrée du proxy en service, s'il est le seul en service et sans ambiguïté
+        live = [i for i, (px, _n) in enumerate(matches) if running[px.dir]]
+        default = live[0] if len(live) == 1 else None
+        if default is not None:
+            say("Proxy en service détecté : %s" % matches[default][0].name)
         idx = choose("Quelle entrée correspond à « %s » ?" % (self_name or os.path.basename(server_dir)),
-                     options)
+                     options, default)
         if idx == len(matches):
             say("Pas de proxy pour ce serveur : vérification du proxy ignorée.")
             return None
@@ -1329,75 +1372,109 @@ def crafty_switch_jar(crafty, sid, new_jar, label):
                  % (e, label, old_exe, new_jar))]
 
 
-def update_proxy(px, crafty, stamp, dry_run=False):
-    """Met à jour Velocity et ses plugins (en place, anciens fichiers sauvegardés)."""
+def clone_and_update_proxy(px, crafty, mappings, target, stamp, dry_run=False):
+    """Clone le proxy (Crafty, ou copie de dossier) puis met à jour Velocity et les plugins DU CLONE.
+    Le proxy d'origine n'est pas modifié. Renvoie (journal, infos du clone ou None)."""
     log = []
     plugins = [p for p in px.plugins if p.status == "update"]
     if not (px.latest or plugins):
-        return [("ok", "Proxy déjà à jour.")]
-    was_running = False
-    if crafty and px.crafty_id:
-        was_running = bool(crafty.stats(px.crafty_id).get("running"))
-        if was_running:
-            warn("Le proxy tourne : l'arrêter déconnecte TOUS les joueurs de TOUS les serveurs derrière lui.")
-            if not ask_yes_no("Arrêter le proxy %s maintenant ?" % px.name, False):
-                return [("manuel", "Mise à jour du proxy annulée : à faire avant d'ouvrir le serveur en %s."
-                         % "nouvelle version")]
-            if not dry_run and not crafty.stop_and_wait(px.crafty_id):
-                return [("erreur", "Le proxy ne s'est pas arrêté à temps, mise à jour annulée.")]
-    elif not ask_yes_no("Le proxy %s est-il arrêté ? (obligatoire pour remplacer son jar)" % px.name, False):
-        return [("manuel", "Mise à jour du proxy annulée (proxy non arrêté).")]
+        return [("ok", "Proxy déjà à jour.")], None
+    new_name = "%s - MC %s" % (px.name, target)
 
-    backup = os.path.join(px.dir, "maj_proxy_%s" % stamp)
-    if dry_run:
-        if px.latest:
-            log.append(("info", "[simulation] Velocity -> %s" % px.latest["name"]))
-        for p in plugins:
-            log.append(("info", "[simulation] plugin %s -> %s" % (p.display_name, p.new["filename"])))
-        return log
-    os.makedirs(backup, exist_ok=True)
-    copy_owner(px.dir, backup)
+    # 1. Clone
+    if crafty and px.crafty_id:
+        running = server_running(crafty, px.crafty_id, px.dir)
+        if running:
+            warn("Crafty refuse de cloner un serveur allumé : le proxy %s sera arrêté le temps de la copie "
+                 "(tous les joueurs de tous ses serveurs sont déconnectés), puis redémarré tel quel." % px.name)
+            if not ask_yes_no("Arrêter brièvement le proxy %s pour le cloner ?" % px.name, False):
+                return [("manuel", "Clone du proxy annulé : à faire avant d'ouvrir le serveur en %s."
+                         % target)], None
+        if dry_run:
+            log.append(("info", "[simulation] clone du proxy %s en « %s »" % (px.name, new_name)))
+            if px.latest:
+                log.append(("info", "[simulation] Velocity du clone -> %s" % px.latest["name"]))
+            for p in plugins:
+                log.append(("info", "[simulation] plugin du clone %s -> %s" % (p.display_name, p.new["filename"])))
+            return log, None
+        if running and not crafty.stop_and_wait(px.crafty_id):
+            return [("erreur", "Le proxy ne s'est pas arrêté à temps, clone annulé.")], None
+        try:
+            new_id = crafty.clone(px.crafty_id)
+        except (HttpError, RuntimeError) as e:
+            new_id = None
+            log.append(("erreur", "Échec du clonage du proxy : %s" % e))
+        finally:
+            if running:
+                try:
+                    crafty.action(px.crafty_id, "start_server")
+                    log.append(("ok", "Proxy d'origine %s redémarré." % px.name))
+                except Exception as e:
+                    log.append(("erreur", "Redémarrage du proxy d'origine impossible : %s" % e))
+        if not new_id:
+            return log, None
+        info = crafty.server(new_id)
+        new_dir = map_path(info["path"], mappings)
+        try:
+            crafty.patch(new_id, {"server_name": new_name})
+        except Exception as e:
+            warn("Renommage du clone du proxy impossible (%s)." % e)
+            new_name = info.get("server_name")
+        log.append(("ok", "Proxy cloné : %s (%s)" % (new_name, new_id)))
+    else:
+        new_id = None
+        new_dir = px.dir.rstrip("/\\") + "_" + target
+        new_name = os.path.basename(new_dir)
+        if os.path.exists(new_dir):
+            return [("erreur", "%s existe déjà : clone du proxy annulé." % new_dir)], None
+        if dry_run:
+            return [("info", "[simulation] copie du proxy vers %s" % new_dir)], None
+        shutil.copytree(px.dir, new_dir, symlinks=True)
+        log.append(("ok", "Proxy copié dans %s" % new_dir))
+    if not os.path.isdir(new_dir):
+        log.append(("erreur", "Dossier du clone du proxy introuvable : %s (vérifie --path-map)." % new_dir))
+        return log, None
+
+    # 2. Mise à jour du clone (les anciens fichiers du clone sont rangés à part)
+    old = os.path.join(new_dir, "anciens_fichiers_%s" % stamp)
+    os.makedirs(old, exist_ok=True)
+    copy_owner(new_dir, old)
     if px.latest:
         name = px.latest["name"]
+        dest = os.path.join(new_dir, name)
         try:
             if px.latest.get("local") and os.path.isfile(px.latest["local"]):
-                shutil.copy2(px.latest["local"], os.path.join(px.dir, name))
+                shutil.copy2(px.latest["local"], dest)
             else:
-                download_file(px.latest["url"], os.path.join(px.dir, name),
-                              {"sha256": px.latest.get("sha256")})
-            copy_owner(px.dir, os.path.join(px.dir, name))
-            if px.jar and px.jar != name and os.path.isfile(os.path.join(px.dir, px.jar)):
-                shutil.move(os.path.join(px.dir, px.jar), os.path.join(backup, px.jar))
-            log.append(("ok", "Velocity mis à jour : %s" % name))
-            if crafty and px.crafty_id:
-                log += crafty_switch_jar(crafty, px.crafty_id, name, "proxy %s" % px.name)
+                download_file(px.latest["url"], dest, {"sha256": px.latest.get("sha256")})
+            copy_owner(new_dir, dest)
+            if px.jar and px.jar != name and os.path.isfile(os.path.join(new_dir, px.jar)):
+                shutil.move(os.path.join(new_dir, px.jar), os.path.join(old, px.jar))
+            log.append(("ok", "Velocity du clone : %s" % name))
+            if new_id:
+                log += crafty_switch_jar(crafty, new_id, name, "clone du proxy")
             else:
-                log.append(("manuel", "Lance le proxy avec %s au lieu de %s." % (name, px.jar)))
+                log.append(("manuel", "Lance le clone du proxy avec %s au lieu de %s." % (name, px.jar)))
         except Exception as e:
-            log.append(("erreur", "Téléchargement de Velocity impossible (%s) : jar inchangé." % e))
-    pdir = os.path.join(px.dir, "plugins")
+            log.append(("erreur", "Téléchargement de Velocity impossible (%s) : jar du clone inchangé." % e))
+    pdir = os.path.join(new_dir, "plugins")
     for p in plugins:
+        cur = os.path.join(pdir, p.filename)
         dest = os.path.join(pdir, p.new["filename"])
         try:
             if p.new["filename"] == p.filename:
-                shutil.move(p.path, os.path.join(backup, p.filename))
+                shutil.move(cur, os.path.join(old, p.filename))
             download_file(p.new["url"], dest, p.new.get("hashes"))
             copy_owner(pdir, dest)
-            if p.new["filename"] != p.filename:
-                shutil.move(p.path, os.path.join(backup, p.filename))
-            log.append(("ok", "Plugin %s -> %s" % (p.display_name, p.new["filename"])))
+            if p.new["filename"] != p.filename and os.path.exists(cur):
+                shutil.move(cur, os.path.join(old, p.filename))
+            log.append(("ok", "Plugin du clone %s -> %s" % (p.display_name, p.new["filename"])))
         except Exception as e:
-            if not os.path.exists(p.path) and os.path.exists(os.path.join(backup, p.filename)):
-                shutil.move(os.path.join(backup, p.filename), p.path)
-            log.append(("erreur", "Plugin %s : échec (%s), ancienne version conservée." % (p.display_name, e)))
-    log.append(("info", "Anciens fichiers du proxy sauvegardés dans %s" % backup))
-    if was_running and ask_yes_no("Redémarrer le proxy %s ?" % px.name, True):
-        try:
-            crafty.action(px.crafty_id, "start_server")
-            log.append(("ok", "Proxy %s redémarré." % px.name))
-        except Exception as e:
-            log.append(("erreur", "Redémarrage du proxy impossible : %s" % e))
-    return log
+            if not os.path.exists(cur) and os.path.exists(os.path.join(old, p.filename)):
+                shutil.move(os.path.join(old, p.filename), cur)
+            log.append(("erreur", "Plugin %s : échec (%s), ancienne version conservée dans le clone."
+                        % (p.display_name, e)))
+    return log, {"name": new_name, "dir": new_dir, "id": new_id}
 
 
 # --------------------------------------------------------------------------- #
@@ -1962,14 +2039,18 @@ def main(argv=None):
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     log = []
+    proxy_clone = None
     plugin_updates = [p for p in proxy.plugins if p.status == "update"] if proxy else []
     if proxy and (proxy.update_available or plugin_updates):
         say()
-        if ask_yes_no("Mettre à jour le proxy %s maintenant, AVANT la migration du serveur ?" % proxy.name,
-                      proxy_status in ("maj", "maj_instable")):
+        say("Le proxy %s sera CLONÉ ; seul le clone est mis à jour, l'original reste intact." % proxy.name)
+        if ask_yes_no("Cloner et mettre à jour le proxy %s maintenant, AVANT la migration du serveur ?"
+                      % proxy.name, proxy_status in ("maj", "maj_instable")):
             if proxy.update_available and not choose_proxy_build(proxy, target):
                 proxy.latest = None
-            log += update_proxy(proxy, crafty, stamp, args.dry_run)
+            proxy_log, proxy_clone = clone_and_update_proxy(proxy, crafty, mappings, target, stamp,
+                                                            args.dry_run)
+            log += proxy_log
             for lvl, txt in log:
                 say("  %-9s %s" % ("[" + lvl + "]", txt))
         else:
@@ -2061,10 +2142,14 @@ def main(argv=None):
         say("Mods retirés         : %s" % backup_dir)
     if errors:
         warn("%d point(s) demandent une action manuelle (voir ci-dessus / le rapport)." % len(errors))
-    say("Le serveur d'origine n'a pas été modifié.")
+    say("Le serveur d'origine n'a pas été modifié%s." % (" (ni le proxy d'origine)" if proxy_clone else ""))
     port = server_port(new_dir)
     say("Le clone écoute sur le même port (%s) que l'original : ne démarre pas les deux en même temps." % port)
-    if proxy:
+    if proxy_clone:
+        say("Bascule : arrête le proxy %s et le serveur d'origine, puis démarre le proxy « %s » "
+            "et le clone du serveur." % (proxy.name, proxy_clone["name"]))
+        say("Retour arrière : l'inverse (arrête les clones, redémarre les originaux).")
+    elif proxy:
         say("Bascule : arrête l'original, démarre le clone. L'entrée '%s' du proxy %s n'a pas à changer."
             % ("', '".join(proxy.entries), proxy.name))
     say("Surveille ensuite logs/latest.log du clone.")

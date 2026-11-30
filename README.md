@@ -19,7 +19,8 @@
 5. **Proxy Velocity** (vérifié **avant** le choix de la version visée) : le script retrouve le proxy
    qui déclare ce serveur dans son `velocity.toml` (parmi les serveurs Crafty, ou via `--proxy-dir`),
    d'après son port. Si ce port est aussi utilisé par un autre serveur Crafty, ou si plusieurs entrées
-   correspondent, il demande quelle entrée désigne ce serveur (sans valeur par défaut).
+   correspondent, il demande quelle entrée désigne ce serveur ; chaque proxy est marqué « en service »
+   ou « arrêté » (Crafty, ou processus local), et celui en service est proposé par défaut.
    lit dans le jar en place la liste exacte des versions de Minecraft qu'il accepte (classe
    `ProtocolVersion`), puis fait de même pour quelques builds plus récents (API PaperMC),
    téléchargés dans un dossier temporaire : le dernier de la branche en place et, pour chaque
@@ -30,9 +31,12 @@
    une confirmation. Au moment de la mise à jour, le build est choisi dans la liste (recommandé :
    le plus stable, de préférence dans la même version majeure ; un changement de version
    majeure est signalé). Les plugins du proxy (ViaVersion…) sont vérifiés sur Modrinth.
-   Le script propose ensuite de mettre à jour le proxy **avant** la migration : arrêt, sauvegarde
-   des anciens fichiers dans `maj_proxy_<date>/`, nouveau jar et plugins, commande de lancement
-   mise à jour dans Crafty, redémarrage.
+   Le script propose ensuite de **cloner** le proxy **avant** la migration du serveur : Crafty exige
+   qu'il soit arrêté le temps de la copie, il est redémarré tel quel juste après. Seul le clone
+   (renommé `<proxy> - MC <version>`) reçoit le nouveau Velocity et les plugins à jour, avec sa
+   commande de lancement mise à jour dans Crafty. Le proxy d'origine reste intact : la bascule
+   consiste à arrêter le proxy et le serveur d'origine puis démarrer les deux clones, et le retour
+   arrière à faire l'inverse.
 6. **Espace disque** : la taille du serveur est comparée à l'espace libre (copie + 20 % + 500 Mo).
 7. **Clonage** : clone le serveur dans Crafty (action `clone_server`, le clone est renommé
    `<nom> - MC <version>`) ou copie le dossier en mode local.
@@ -97,7 +101,8 @@ Options utiles :
 
 - Proxy : seul Velocity est géré. Si la classe `ProtocolVersion` est introuvable dans le jar,
   la compatibilité est déduite de la date du build (« probablement OK »), à confirmer au démarrage.
-  Mettre à jour le proxy déconnecte tous les joueurs de tous les serveurs derrière lui.
+  Cloner un proxy allumé impose de l'arrêter quelques secondes : tous les joueurs de tous les serveurs
+  derrière lui sont déconnectés.
 - Le clone garde le port de l'original : pour basculer, arrêter l'original puis démarrer le clone
   (l'entrée du proxy n'a pas à changer).
 
