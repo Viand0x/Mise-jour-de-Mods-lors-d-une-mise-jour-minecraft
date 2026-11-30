@@ -83,7 +83,7 @@ def die(msg, code=1):
 
 
 def ask(question, default=None):
-    suffix = " [%s]" % default if default not in (None, "") else ""
+    suffix = " [Entrée = %s]" % default if default not in (None, "") else ""
     if ASSUME_YES:
         say("%s%s : %s" % (question, suffix, default if default is not None else ""))
         return default
@@ -1193,7 +1193,17 @@ def main(argv=None):
         say("  versions communes à tous les mods identifiés : %s" % ", ".join(sorted(common)))
     default_current = args.current or (detected[0][1] if detected else
                                        (sorted(common)[-1] if common else None))
-    current = args.current or ask("Version Minecraft actuelle", default_current)
+    if args.current:
+        current = args.current
+    elif default_current:
+        src = detected[0][0] if detected else "les versions communes des mods"
+        if ask_yes_no("Version actuelle détectée : %s (d'après %s). Tu confirmes ?"
+                      % (default_current, src), True):
+            current = default_current
+        else:
+            current = ask("Quelle est la version Minecraft actuelle ? (ex. 1.21.1)")
+    else:
+        current = ask("Version actuelle non détectée. Quelle est-elle ? (ex. 1.21.1)")
     if not current:
         die("Version actuelle inconnue.")
 
