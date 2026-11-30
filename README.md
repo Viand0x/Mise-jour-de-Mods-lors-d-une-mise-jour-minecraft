@@ -115,6 +115,13 @@ Options utiles :
 | `--snapshots` | Proposer aussi les snapshots |
 | `-y` | Valeurs par défaut partout (mais refuse de continuer si des mods sont incompatibles) |
 
+## Noms des clones
+
+Le clone est nommé `<nom d'origine> - MC <version visée>`. Si le serveur (ou le proxy) a déjà été migré
+avec le script, les suffixes `- MC <version>` et `(Copy)` sont d'abord retirés :
+« Fabric 1.21.6 - MC 26.1.2 » migré en 26.3 donne « Fabric 1.21.6 - MC 26.3 ». En mode dossier local,
+`survie_26.1.2` donne `survie_26.3`.
+
 ## Limites
 
 - Proxy : seul Velocity est géré. Si la classe `ProtocolVersion` est introuvable dans le jar,

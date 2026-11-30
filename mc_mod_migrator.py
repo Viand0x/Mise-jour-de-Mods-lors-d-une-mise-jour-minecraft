@@ -1687,11 +1687,31 @@ def confirm_proxy_plugins(px, target, allow_unstable=False):
                 p.status = "remove"
 
 
+CLONE_SUFFIX_RE = re.compile(r"(?:\s*-\s*MC\s+\d+(?:\.\d+){1,2}|\s*\((?:Copy|Copie)(?:\s+\d+)?\))+\s*$", re.I)
+CLONE_DIR_SUFFIX_RE = re.compile(r"(?:_\d+(?:\.\d+){1,2})+$")
+
+
+def clone_name(name, target):
+    """Nom d'un clone : nom d'origine nettoyé des suffixes « - MC x.y » / « (Copy) » laissés par une
+    migration précédente, puis « - MC <version visée> ».
+    Ex. « Fabric 1.21.6 - MC 26.1.2 » -> « Fabric 1.21.6 - MC 26.3 »."""
+    base = CLONE_SUFFIX_RE.sub("", name or "").strip() or (name or "").strip()
+    return "%s - MC %s" % (base, target)
+
+
+def clone_dir(path, target):
+    """Dossier d'une copie locale : « survie_26.1.2 » -> « survie_26.3 » (pas « survie_26.1.2_26.3 »)."""
+    path = path.rstrip("/\\")
+    head, base = os.path.split(path)
+    base = CLONE_DIR_SUFFIX_RE.sub("", base) or base
+    return os.path.join(head, "%s_%s" % (base, target))
+
+
 def proxy_clone_name(px, crafty, target):
     """Nom que portera le clone du proxy (serveur Crafty, ou dossier en mode local)."""
     if crafty and px.crafty_id:
-        return "%s - MC %s" % (px.name, target)
-    return os.path.basename(px.dir.rstrip("/\\") + "_" + target)
+        return clone_name(px.name, target)
+    return os.path.basename(clone_dir(px.dir, target))
 
 
 def clone_and_update_proxy(px, crafty, mappings, target, stamp, dry_run=False):
@@ -1748,7 +1768,7 @@ def clone_and_update_proxy(px, crafty, mappings, target, stamp, dry_run=False):
         log.append(("ok", "Proxy cloné : %s (%s)" % (new_name, new_id)))
     else:
         new_id = None
-        new_dir = px.dir.rstrip("/\\") + "_" + target
+        new_dir = clone_dir(px.dir, target)
         new_name = os.path.basename(new_dir)
         if os.path.exists(new_dir):
             return [("erreur", "%s existe déjà : clone du proxy annulé." % new_dir)], None
@@ -2508,7 +2528,7 @@ def main(argv=None):
                 die("Échec du clonage : %s" % e)
             new_info = crafty.server(new_id)
             new_dir = map_path(new_info["path"], mappings)
-            new_name = "%s - MC %s" % (server_info.get("server_name"), target)
+            new_name = clone_name(server_info.get("server_name"), target)
             try:
                 crafty.patch(new_id, {"server_name": new_name})
             except Exception as e:
@@ -2519,7 +2539,7 @@ def main(argv=None):
             if not os.path.isdir(os.path.join(new_dir, "mods")):
                 die("Le dossier mods/ du clone est introuvable : %s (vérifie --path-map)." % new_dir)
     else:
-        default_dest = args.dest_dir or "%s_%s" % (server_dir.rstrip("/\\"), target)
+        default_dest = args.dest_dir or clone_dir(server_dir, target)
         if not ask_yes_no("Copier le serveur dans un nouveau dossier pour la version %s ?" % target, True):
             say("Abandon. Rien n'a été modifié.")
             return 0

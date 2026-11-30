@@ -632,6 +632,16 @@ class OfflineTest(unittest.TestCase):
                              "velocity-3.4.0-SNAPSHOT-400.jar (celui de la commande de lancement, "
                              "ancien mis de côté)"), log)
 
+    def test_clone_names(self):
+        self.assertEqual(mm.clone_name("Fabric 1.21.6", "26.1.2"), "Fabric 1.21.6 - MC 26.1.2")
+        self.assertEqual(mm.clone_name("Fabric 1.21.6 - MC 26.1.2", "26.3"), "Fabric 1.21.6 - MC 26.3")
+        self.assertEqual(mm.clone_name("proxyfifi - MC 26.1.2 (Copy)", "26.3"), "proxyfifi - MC 26.3")
+        self.assertEqual(mm.clone_name("Survie - MC 1.21.4 - MC 1.21.8 (Copy 2)", "26.3"), "Survie - MC 26.3")
+        self.assertEqual(mm.clone_name("Lobby", "26.3"), "Lobby - MC 26.3")
+        self.assertEqual(mm.clone_dir("/srv/survie", "1.21.3"), "/srv/survie_1.21.3")
+        self.assertEqual(mm.clone_dir("/srv/survie_1.21.3/", "1.21.4"), "/srv/survie_1.21.4")
+        self.assertEqual(mm.clone_dir("/srv/serveur-26", "26.1"), "/srv/serveur-26_26.1")
+
     def test_launch_jar_name(self):
         self.assertEqual(mm.launch_jar_name("java -Xms1024M -Xmx2048M -jar fabric-server-launch.jar nogui"),
                          "fabric-server-launch.jar")
